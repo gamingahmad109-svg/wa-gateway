@@ -26,6 +26,16 @@ data class SilentMessageEntity(
     val chatJid: String,
     /** Author JID (participant inside a group, or same as [chatJid] in a direct chat). */
     val senderJid: String,
+    /** Human-readable chat title (saved contact name / pushName for private chats, or group subject). */
+    val chatName: String = "",
+    /** Human-readable sender name (saved contact name / pushName, especially useful inside groups). */
+    val senderName: String = "",
+    /** Normalized international phone number for private chats (e.g. +62 812-3456-789); empty for groups. */
+    val chatPhone: String = "",
+    /** Normalized international phone number for the message author (e.g. +62 812-3456-789). */
+    val senderPhone: String = "",
+    /** WhatsApp profile About/Bio ("Status") for private chats, or group description for groups. */
+    val chatBio: String = "",
     val isGroup: Boolean = false,
     /** WhatsApp server message ID (Info.ID), required when restoring read receipts on reply. */
     val whatsappMessageId: String = "",

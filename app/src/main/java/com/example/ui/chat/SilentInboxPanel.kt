@@ -435,6 +435,17 @@ private fun SilentConversationRow(
                 )
             }
 
+            val secondarySubtitle = summary.displayPhone.ifBlank { summary.displayBio }
+            if (secondarySubtitle.isNotBlank()) {
+                Text(
+                    text = secondarySubtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
             Spacer(modifier = Modifier.height(3.dp))
 
             Row(
@@ -519,9 +530,12 @@ private fun SilentThreadView(
     val isGroup = remember(chatJid, messages) {
         chatJid.endsWith("@g.us") || messages.any { it.isGroup }
     }
-    val displayTitle = remember(chatJid, isGroup) {
-        SilentInboxLogic.formatDisplayName(chatJid, isGroup)
+    val identity = remember(chatJid, isGroup, messages) {
+        SilentInboxLogic.resolveConversationIdentity(chatJid, isGroup, messages)
     }
+    val displayTitle = identity.displayTitle
+    val displayPhone = identity.displayPhone
+    val displayBio = identity.displayBio
     val pendingReceiptCount = remember(messages) {
         messages.count { !it.isOutgoing && !it.readReceiptSent && it.whatsappMessageId.isNotBlank() }
     }
@@ -529,6 +543,7 @@ private fun SilentThreadView(
     val listState = rememberLazyListState()
     val clipboardManager = LocalClipboardManager.current
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showProfileDialog by remember { mutableStateOf(false) }
 
     // Scroll to newest message and keep local unread cleared while viewing this thread
     LaunchedEffect(messages.size) {
@@ -536,6 +551,96 @@ private fun SilentThreadView(
             listState.animateScrollToItem(messages.size - 1)
             viewModel.openSilentChat(chatJid)
         }
+    }
+
+    if (showProfileDialog) {
+        val copyablePhone = displayPhone.ifBlank {
+            SilentInboxLogic.formatInternationalPhone(chatJid)
+        }
+        AlertDialog(
+            onDismissRequest = { showProfileDialog = false },
+            title = {
+                Text(
+                    text = if (isGroup) "Info Grup (Silent)" else "Info Profil WhatsApp (Silent)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column {
+                        Text(
+                            text = if (isGroup) "Nama Grup" else "Nama Profil / Kontak",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = displayTitle,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    if (!isGroup && copyablePhone.isNotBlank()) {
+                        Column {
+                            Text(
+                                text = "Nomor Internasional",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = copyablePhone,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.ContentCopy,
+                                    contentDescription = "Salin nomor",
+                                    tint = AgentSilentIndigo,
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable {
+                                            clipboardManager.setText(AnnotatedString(copyablePhone))
+                                        }
+                                )
+                            }
+                        }
+                    }
+
+                    Column {
+                        Text(
+                            text = if (isGroup) "Deskripsi Grup" else "Bio / Info WhatsApp",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = displayBio.ifBlank {
+                                if (isGroup) "Belum ada deskripsi grup."
+                                else "Bio kosong atau disembunyikan oleh pengaturan privasi kontak."
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (displayBio.isNotBlank()) MaterialTheme.colorScheme.onSurface
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Text(
+                        text = "Dibaca diam-diam tanpa mengirim centang biru.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AgentSilentIndigo
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showProfileDialog = false }) {
+                    Text("Tutup")
+                }
+            }
+        )
     }
 
     if (showDeleteDialog) {
@@ -583,53 +688,100 @@ private fun SilentThreadView(
                     )
                 }
 
-                Box(
+                Row(
                     modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (isGroup) MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
-                            else AgentSilentIndigo.copy(alpha = 0.14f)
-                        ),
-                    contentAlignment = Alignment.Center
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showProfileDialog = true }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = if (isGroup) Icons.Default.Group else Icons.Default.Person,
-                        contentDescription = null,
-                        tint = if (isGroup) MaterialTheme.colorScheme.secondary else AgentSilentIndigo,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isGroup) MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
+                                else AgentSilentIndigo.copy(alpha = 0.14f)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isGroup) Icons.Default.Group else Icons.Default.Person,
+                            contentDescription = null,
+                            tint = if (isGroup) MaterialTheme.colorScheme.secondary else AgentSilentIndigo,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
 
-                Spacer(modifier = Modifier.width(10.dp))
+                    Spacer(modifier = Modifier.width(10.dp))
 
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = displayTitle,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = buildString {
-                            append(if (isGroup) "Grup WhatsApp" else "Chat Pribadi")
-                            if (pendingReceiptCount > 0) {
-                                append(" · $pendingReceiptCount belum centang biru")
-                            } else {
-                                append(" · Status baca normal")
-                            }
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (pendingReceiptCount > 0) AgentSilentIndigo
-                        else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = displayTitle,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = buildString {
+                                if (displayPhone.isNotBlank()) {
+                                    append(displayPhone)
+                                } else {
+                                    append(if (isGroup) "Grup WhatsApp" else "Chat Pribadi")
+                                }
+                                if (pendingReceiptCount > 0) {
+                                    append(" · $pendingReceiptCount belum centang biru")
+                                } else {
+                                    append(" · Status baca normal")
+                                }
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (pendingReceiptCount > 0) AgentSilentIndigo
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
 
                 IconButton(onClick = { showDeleteDialog = true }) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteOutline,
                         contentDescription = "Hapus riwayat percakapan lokal"
+                    )
+                }
+            }
+        }
+
+        // WhatsApp Profile Bio / Group Description strip when available
+        if (displayBio.isNotBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showProfileDialog = true }
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isGroup) "Deskripsi: " else "Bio: ",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = displayBio,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
@@ -822,7 +974,11 @@ private fun SilentMessageBubble(
                 Column(modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
                     if (showSenderLabel) {
                         Text(
-                            text = SilentInboxLogic.formatDisplayName(message.senderJid, isGroup = false),
+                            text = SilentInboxLogic.formatSenderLabel(
+                                senderName = message.senderName,
+                                senderPhone = message.senderPhone,
+                                senderJid = message.senderJid
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = AgentSilentIndigo

@@ -65,7 +65,10 @@ class SilentInboxRepositoryTest {
     }
 
     private class FakeSilentGatewayOps(
-        override var isGatewayConnected: Boolean = true
+        override var isGatewayConnected: Boolean = true,
+        val displayNames: MutableMap<String, String> = mutableMapOf(),
+        val phoneNumbers: MutableMap<String, String> = mutableMapOf(),
+        val bios: MutableMap<String, String> = mutableMapOf()
     ) : SilentGatewayOperations {
         val markedRead = mutableListOf<Triple<String, String, String>>()
         val sentTexts = mutableListOf<Pair<String, String>>()
@@ -86,6 +89,15 @@ class SilentInboxRepositoryTest {
 
         override suspend fun downloadMedia(payload: ByteArray): Result<ByteArray> =
             Result.success(payload)
+
+        override suspend fun resolveDisplayName(jid: String): String =
+            displayNames[jid].orEmpty()
+
+        override suspend fun resolvePhoneNumber(jid: String): String =
+            phoneNumbers[jid].orEmpty()
+
+        override suspend fun resolveBio(jid: String): String =
+            bios[jid].orEmpty()
     }
 
     @Test
@@ -252,13 +264,114 @@ class SilentInboxRepositoryTest {
         assertEquals(2, summaries.size)
         // Newest first (group message)
         assertEquals("Grup 120363001234", summaries[0].displayTitle)
+        assertEquals("", summaries[0].displayPhone)
         assertEquals("[Dokumen] laporan.pdf", summaries[0].lastMessagePreview)
-        assertEquals("+628123456789", summaries[1].displayTitle)
+        assertEquals("+62 812-3456-789", summaries[1].displayTitle)
+        assertEquals("", summaries[1].displayPhone)
 
         assertEquals(1, SilentInboxLogic.filterSummaries(summaries, SilentInboxFilter.UNREAD, "").size)
         assertEquals(1, SilentInboxLogic.filterSummaries(summaries, SilentInboxFilter.GROUP, "").size)
         assertEquals(1, SilentInboxLogic.filterSummaries(summaries, SilentInboxFilter.PRIVATE, "").size)
         assertEquals(1, SilentInboxLogic.filterSummaries(summaries, SilentInboxFilter.ALL, "laporan").size)
+        assertEquals(1, SilentInboxLogic.filterSummaries(summaries, SilentInboxFilter.ALL, "08123456").size)
         assertEquals(1_700_000_100_000L, SilentInboxLogic.normalizeTimestampMs(1_700_000_100L))
+    }
+
+    @Test
+    fun resolvesContactNameAndInternationalPhoneForLidWithoutFakePhoneFormatting() = runTest {
+        val dao = FakeSilentMessageDao()
+        val lidJid = "219847192837412@lid"
+        val unresolvedLid = "998877665544332@lid"
+        val groupJid = "120363999000@g.us"
+        val memberLid = "112233445566778@lid"
+
+        val gateway = FakeSilentGatewayOps(
+            isGatewayConnected = true,
+            displayNames = mutableMapOf(
+                lidJid to "Budi Santoso",
+                groupJid to "Grup Keluarga",
+                memberLid to "Siti Aminah"
+            ),
+            phoneNumbers = mutableMapOf(
+                lidJid to "6281234567890",
+                memberLid to "628561122334"
+            ),
+            bios = mutableMapOf(
+                lidJid to "Sedang di kantor · Fast response",
+                groupJid to "Koordinasi acara keluarga besar"
+            )
+        )
+        val tempDir = Files.createTempDirectory("silent_identity_test").toFile()
+        val repo = SilentInboxRepository(dao, gateway, tempDir)
+
+        // 1. LID with resolved name + phone + bio -> shows contact name, formatted phone, and WhatsApp bio
+        val savedKnown = repo.recordIncomingText(
+            sender = lidJid,
+            chat = lidJid,
+            isGroup = false,
+            text = "Halo bang",
+            whatsappMessageId = "m_lid_1",
+            timestamp = 1_700_001_000L,
+            readReceiptSent = false
+        )
+        assertEquals("Budi Santoso", savedKnown.chatName)
+        assertEquals("+62 812-3456-7890", savedKnown.chatPhone)
+        assertEquals("Sedang di kantor · Fast response", savedKnown.chatBio)
+        assertEquals(0, gateway.markedRead.size)
+
+        // 2. Completely unmapped LID -> NEVER formats LID digits as "+998877665544332"
+        val savedUnknown = repo.recordIncomingText(
+            sender = unresolvedLid,
+            chat = unresolvedLid,
+            isGroup = false,
+            text = "Siapa ini?",
+            whatsappMessageId = "m_lid_2",
+            timestamp = 1_700_001_100L,
+            readReceiptSent = false
+        )
+        assertEquals("", savedUnknown.chatPhone)
+
+        // 3. Group message from a LID participant -> resolves group subject + description + participant name & phone
+        val savedGroup = repo.recordIncomingText(
+            sender = memberLid,
+            chat = groupJid,
+            isGroup = true,
+            text = "Jangan lupa makan",
+            whatsappMessageId = "m_grp_1",
+            timestamp = 1_700_001_200L,
+            readReceiptSent = false
+        )
+        assertEquals("Grup Keluarga", savedGroup.chatName)
+        assertEquals("Koordinasi acara keluarga besar", savedGroup.chatBio)
+        assertEquals("Siti Aminah", savedGroup.senderName)
+        assertEquals("+62 856-1122-334", savedGroup.senderPhone)
+        assertEquals(
+            "Siti Aminah · +62 856-1122-334",
+            SilentInboxLogic.formatSenderLabel(savedGroup.senderName, savedGroup.senderPhone, savedGroup.senderJid)
+        )
+
+        val summaries = repo.conversationsFlow.first().associateBy { it.chatJid }
+        assertEquals("Budi Santoso", summaries.getValue(lidJid).displayTitle)
+        assertEquals("+62 812-3456-7890", summaries.getValue(lidJid).displayPhone)
+        assertEquals("Sedang di kantor · Fast response", summaries.getValue(lidJid).displayBio)
+        assertEquals("Kontak WA (LID)", summaries.getValue(unresolvedLid).displayTitle)
+        assertEquals("", summaries.getValue(unresolvedLid).displayPhone)
+        assertEquals("Grup Keluarga", summaries.getValue(groupJid).displayTitle)
+        assertEquals("", summaries.getValue(groupJid).displayPhone)
+        assertEquals("Koordinasi acara keluarga besar", summaries.getValue(groupJid).displayBio)
+
+        // Searching by contact name, international digits, Indonesian local "08...", or WhatsApp bio works
+        val allSummaries = summaries.values.toList()
+        assertEquals(1, SilentInboxLogic.filterSummaries(allSummaries, SilentInboxFilter.ALL, "Budi").size)
+        assertEquals(1, SilentInboxLogic.filterSummaries(allSummaries, SilentInboxFilter.ALL, "+62 812").size)
+        assertEquals(1, SilentInboxLogic.filterSummaries(allSummaries, SilentInboxFilter.ALL, "08123456").size)
+        assertEquals(1, SilentInboxLogic.filterSummaries(allSummaries, SilentInboxFilter.ALL, "Fast response").size)
+        assertEquals(1, SilentInboxLogic.filterSummaries(allSummaries, SilentInboxFilter.GROUP, "Keluarga").size)
+
+        // Raw non-ID international number formatting (+1...)
+        assertEquals("+14155552671", SilentInboxLogic.formatInternationalPhone("14155552671@s.whatsapp.net"))
+        assertEquals("", SilentInboxLogic.formatInternationalPhone("219847192837412@lid"))
+
+        tempDir.deleteRecursively()
     }
 }

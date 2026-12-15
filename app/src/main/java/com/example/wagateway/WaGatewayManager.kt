@@ -316,6 +316,45 @@ class WaGatewayManager private constructor(context: Context) :
         }
     }
 
+    /**
+     * Resolves a human-readable contact name (saved WhatsApp name or PushName) or group subject
+     * using the native gateway's local cache/store without sending any read receipt.
+     */
+    override suspend fun resolveDisplayName(jid: String): String = withContext(Dispatchers.IO) {
+        if (jid.isBlank()) return@withContext ""
+        try {
+            client?.getDisplayName(jid)?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /**
+     * Resolves international phone digits (e.g. "628123456789") for a user JID or LID
+     * via whatsmeow's local LID->PN store without sending any read receipt.
+     */
+    override suspend fun resolvePhoneNumber(jid: String): String = withContext(Dispatchers.IO) {
+        if (jid.isBlank()) return@withContext ""
+        try {
+            client?.resolvePhone(jid)?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    /**
+     * Fetches the contact's WhatsApp About/Bio ("Status") or group description ("Topic")
+     * via read-only metadata lookup without sending any read receipt.
+     */
+    override suspend fun resolveBio(jid: String): String = withContext(Dispatchers.IO) {
+        if (jid.isBlank()) return@withContext ""
+        try {
+            client?.getBio(jid)?.trim().orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
     /** Sends a read receipt (centang biru) for an incoming message when Silent Mode is OFF. */
     suspend fun markRead(chat: String, sender: String, messageId: String): Result<Unit> {
         if (_isSilentMode.value) {

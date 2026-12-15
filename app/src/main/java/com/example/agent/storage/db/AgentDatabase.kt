@@ -40,7 +40,7 @@ import com.example.agent.storage.entity.SilentMessageEntity
         McpServerEntity::class,
         SilentMessageEntity::class
     ],
-    version = 6,
+    version = 8,
     exportSchema = false
 )
 abstract class AgentDatabase : RoomDatabase() {
@@ -195,6 +195,29 @@ abstract class AgentDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v6 -> v7: resolved WhatsApp contact/group display names and international phone
+         * numbers on silent_messages so Silent Reader shows human-readable identities instead
+         * of raw @lid / @s.whatsapp.net JIDs.
+         */
+        private val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `chatName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `senderName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `chatPhone` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `senderPhone` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        /**
+         * v7 -> v8: WhatsApp profile Bio/About (or group description) on silent_messages.
+         */
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `chatBio` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getInstance(context: Context): AgentDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -202,7 +225,15 @@ abstract class AgentDatabase : RoomDatabase() {
                     AgentDatabase::class.java,
                     "agent_database.db"
                 )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                .addMigrations(
+                    MIGRATION_1_2,
+                    MIGRATION_2_3,
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                    MIGRATION_5_6,
+                    MIGRATION_6_7,
+                    MIGRATION_7_8
+                )
                 .build()
                 .also { INSTANCE = it }
             }

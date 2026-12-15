@@ -71,6 +71,17 @@ class Client(
     fun setTyping(chat: String, typing: Boolean) {
     }
 
+    fun getDisplayName(jid: String): String = ""
+
+    fun getBio(jid: String): String = ""
+
+    fun resolvePhone(jid: String): String {
+        val trimmed = jid.trim()
+        if (!trimmed.endsWith("@s.whatsapp.net")) return ""
+        val digits = trimmed.substringBefore('@').substringBefore(':')
+        return if (digits.all { it.isDigit() } && digits.length >= 6) digits else ""
+    }
+
     fun resetSession() {
         isLoggedIn = false
         isConnected = false

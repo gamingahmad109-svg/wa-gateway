@@ -31,6 +31,13 @@ type Client struct {
 	// kept so the client can be rebuilt on a clean device after a session reset
 	dbPath string
 	logger waLog.Logger
+
+	// thread-safe caches for resolved contact/group display names, phones, and WhatsApp bio/about
+	cacheMu    sync.RWMutex
+	nameCache  map[string]string
+	phoneCache map[string]string
+	bioCache   map[string]string
+	bioFetched map[string]bool
 }
 
 // NewClient initializes a new WhatsApp Gateway client with local SQLite session storage.
@@ -43,12 +50,16 @@ func NewClient(dbPath string, listener WaEventListener) (*Client, error) {
 
 	cli := whatsmeow.NewClient(device, logger)
 	client := &Client{
-		cli:       cli,
-		container: container,
-		db:        db,
-		listener:  listener,
-		dbPath:    dbPath,
-		logger:    logger,
+		cli:        cli,
+		container:  container,
+		db:         db,
+		listener:   listener,
+		dbPath:     dbPath,
+		logger:     logger,
+		nameCache:  make(map[string]string),
+		phoneCache: make(map[string]string),
+		bioCache:   make(map[string]string),
+		bioFetched: make(map[string]bool),
 	}
 
 	cli.AddEventHandler(func(rawEvt interface{}) {
@@ -78,8 +89,9 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 			return
 		}
 
-		sender := evt.Info.Sender.ToNonAD().String()
-		chat := evt.Info.Chat.ToNonAD().String()
+		// Resolve @lid -> @s.whatsapp.net when available and cache contact/group display names
+		// purely via local store lookups & read-only group metadata (never sends read receipts).
+		sender, chat := c.resolveAndCacheMessageMeta(evt)
 		// Info.ID is forwarded so Kotlin can mark the message as read (centang biru)
 		// and, later on, edit it once the agent has produced a reply.
 		msgID := string(evt.Info.ID)
@@ -145,6 +157,388 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 
 		c.listener.OnMessage(sender, chat, evt.Info.IsGroup, text, msgID, ts)
 	}
+}
+
+func (c *Client) setCachedName(jidStr, name string) {
+	name = strings.TrimSpace(name)
+	if jidStr == "" || name == "" {
+		return
+	}
+	c.cacheMu.Lock()
+	if c.nameCache == nil {
+		c.nameCache = make(map[string]string)
+	}
+	c.nameCache[jidStr] = name
+	c.cacheMu.Unlock()
+}
+
+func (c *Client) setCachedPhone(jidStr, phone string) {
+	phone = strings.TrimSpace(phone)
+	if jidStr == "" || phone == "" {
+		return
+	}
+	c.cacheMu.Lock()
+	if c.phoneCache == nil {
+		c.phoneCache = make(map[string]string)
+	}
+	c.phoneCache[jidStr] = phone
+	c.cacheMu.Unlock()
+}
+
+func (c *Client) setCachedBio(jidStr, bio string) {
+	if jidStr == "" {
+		return
+	}
+	bio = strings.TrimSpace(bio)
+	c.cacheMu.Lock()
+	if c.bioCache == nil {
+		c.bioCache = make(map[string]string)
+	}
+	if c.bioFetched == nil {
+		c.bioFetched = make(map[string]bool)
+	}
+	c.bioFetched[jidStr] = true
+	if bio != "" {
+		c.bioCache[jidStr] = bio
+	}
+	c.cacheMu.Unlock()
+}
+
+// resolvePhoneJID prefers a phone-number JID (@s.whatsapp.net) over an @lid JID,
+// checking SenderAlt/RecipientAlt first and falling back to whatsmeow's local LID store.
+func (c *Client) resolvePhoneJID(ctx context.Context, primary types.JID, alts ...types.JID) types.JID {
+	cleanPrimary := primary.ToNonAD()
+	if cleanPrimary.Server == types.DefaultUserServer && cleanPrimary.User != "" {
+		return cleanPrimary
+	}
+	for _, alt := range alts {
+		cleanAlt := alt.ToNonAD()
+		if !cleanAlt.IsEmpty() && cleanAlt.Server == types.DefaultUserServer && cleanAlt.User != "" {
+			return cleanAlt
+		}
+	}
+	if cleanPrimary.Server == types.HiddenUserServer && c.cli != nil && c.cli.Store != nil && c.cli.Store.LIDs != nil {
+		if pn, err := c.cli.Store.LIDs.GetPNForLID(ctx, cleanPrimary); err == nil && !pn.IsEmpty() {
+			cleanPN := pn.ToNonAD()
+			if cleanPN.Server == types.DefaultUserServer && cleanPN.User != "" {
+				return cleanPN
+			}
+		}
+	}
+	return cleanPrimary
+}
+
+// lookupContactName reads WhatsApp's local synced contact store (saved name / business name / pushName)
+// and falls back to the live incoming WhatsApp profile name (PushName) with zero read-receipt leaks.
+func (c *Client) lookupContactName(ctx context.Context, pushName string, jids ...types.JID) string {
+	var storedPushName string
+	if c.cli != nil && c.cli.Store != nil && c.cli.Store.Contacts != nil {
+		for _, jid := range jids {
+			clean := jid.ToNonAD()
+			if clean.IsEmpty() {
+				continue
+			}
+			info, err := c.cli.Store.Contacts.GetContact(ctx, clean)
+			if err != nil || !info.Found {
+				continue
+			}
+			if name := strings.TrimSpace(info.FullName); name != "" {
+				return name
+			}
+			if name := strings.TrimSpace(info.FirstName); name != "" {
+				return name
+			}
+			if name := strings.TrimSpace(info.BusinessName); name != "" {
+				return name
+			}
+			if storedPushName == "" {
+				storedPushName = strings.TrimSpace(info.PushName)
+			}
+		}
+	}
+	if livePush := strings.TrimSpace(pushName); livePush != "" {
+		return livePush
+	}
+	return storedPushName
+}
+
+// lookupUserBio fetches a WhatsApp user's About/Bio ("Status") and optional verified business name
+// via a read-only GetUserInfo IQ query (never sends read receipts or presence). Results are cached.
+func (c *Client) lookupUserBio(ctx context.Context, jids ...types.JID) string {
+	var target types.JID
+	for _, jid := range jids {
+		clean := jid.ToNonAD()
+		if clean.IsEmpty() || clean.Server == types.GroupServer {
+			continue
+		}
+		if clean.Server == types.DefaultUserServer {
+			target = clean
+			break
+		}
+		if target.IsEmpty() {
+			target = clean
+		}
+	}
+	if target.IsEmpty() {
+		return ""
+	}
+	key := target.String()
+
+	c.cacheMu.RLock()
+	alreadyFetched := c.bioFetched[key]
+	cachedBio := c.bioCache[key]
+	c.cacheMu.RUnlock()
+	if alreadyFetched {
+		return cachedBio
+	}
+
+	if c.cli == nil || !c.cli.IsConnected() {
+		return ""
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	userMap, err := c.cli.GetUserInfo(qCtx, []types.JID{target})
+	if err != nil {
+		return ""
+	}
+	var bio string
+	var verifiedName string
+	if info, ok := userMap[target]; ok {
+		bio = strings.TrimSpace(info.Status)
+		if info.VerifiedName != nil && info.VerifiedName.Details != nil {
+			verifiedName = strings.TrimSpace(info.VerifiedName.Details.GetVerifiedName())
+		}
+	} else {
+		for _, info := range userMap {
+			bio = strings.TrimSpace(info.Status)
+			if info.VerifiedName != nil && info.VerifiedName.Details != nil {
+				verifiedName = strings.TrimSpace(info.VerifiedName.Details.GetVerifiedName())
+			}
+			break
+		}
+	}
+
+	c.setCachedBio(key, bio)
+	for _, jid := range jids {
+		clean := jid.ToNonAD()
+		if !clean.IsEmpty() {
+			c.setCachedBio(clean.String(), bio)
+		}
+	}
+	if verifiedName != "" {
+		c.cacheMu.RLock()
+		existingName := c.nameCache[key]
+		c.cacheMu.RUnlock()
+		if existingName == "" {
+			c.setCachedName(key, verifiedName)
+			for _, jid := range jids {
+				clean := jid.ToNonAD()
+				if !clean.IsEmpty() {
+					c.setCachedName(clean.String(), verifiedName)
+				}
+			}
+		}
+	}
+	return bio
+}
+
+// lookupGroupName returns the cached WhatsApp group subject (and caches group description/topic)
+// via a read-only IQ query.
+func (c *Client) lookupGroupName(ctx context.Context, groupJID types.JID) string {
+	clean := groupJID.ToNonAD()
+	if clean.IsEmpty() || clean.Server != types.GroupServer {
+		return ""
+	}
+	key := clean.String()
+
+	c.cacheMu.RLock()
+	cached := c.nameCache[key]
+	c.cacheMu.RUnlock()
+	if cached != "" {
+		return cached
+	}
+
+	if c.cli == nil || !c.cli.IsConnected() {
+		return ""
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	info, err := c.cli.GetGroupInfo(qCtx, clean)
+	if err != nil || info == nil {
+		return ""
+	}
+	name := strings.TrimSpace(info.GroupName.Name)
+	if name != "" {
+		c.setCachedName(key, name)
+	}
+	c.setCachedBio(key, info.GroupTopic.Topic)
+	return name
+}
+
+func (c *Client) resolveAndCacheMessageMeta(evt *events.Message) (string, string) {
+	ctx := context.Background()
+	rawSender := evt.Info.Sender.ToNonAD()
+	rawChat := evt.Info.Chat.ToNonAD()
+
+	resolvedSender := c.resolvePhoneJID(ctx, rawSender, evt.Info.SenderAlt)
+	senderStr := resolvedSender.String()
+
+	if resolvedSender.Server == types.DefaultUserServer && resolvedSender.User != "" {
+		c.setCachedPhone(senderStr, resolvedSender.User)
+		c.setCachedPhone(rawSender.String(), resolvedSender.User)
+	}
+
+	senderName := c.lookupContactName(ctx, evt.Info.PushName, resolvedSender, rawSender)
+	if senderName != "" {
+		c.setCachedName(senderStr, senderName)
+		c.setCachedName(rawSender.String(), senderName)
+	}
+
+	if evt.Info.IsGroup || rawChat.Server == types.GroupServer {
+		chatStr := rawChat.String()
+		_ = c.lookupGroupName(ctx, rawChat)
+		return senderStr, chatStr
+	}
+
+	resolvedChat := c.resolvePhoneJID(ctx, rawChat, evt.Info.SenderAlt, evt.Info.RecipientAlt, resolvedSender)
+	chatStr := resolvedChat.String()
+	if resolvedChat.Server == types.DefaultUserServer && resolvedChat.User != "" {
+		c.setCachedPhone(chatStr, resolvedChat.User)
+		c.setCachedPhone(rawChat.String(), resolvedChat.User)
+	}
+	chatName := c.lookupContactName(ctx, evt.Info.PushName, resolvedChat, rawChat, resolvedSender)
+	if chatName != "" {
+		c.setCachedName(chatStr, chatName)
+		c.setCachedName(rawChat.String(), chatName)
+	}
+	// Fetch & cache WhatsApp user Bio/About (and verified business name fallback) once per contact
+	_ = c.lookupUserBio(ctx, resolvedChat, rawChat, resolvedSender)
+	return senderStr, chatStr
+}
+
+// GetDisplayName resolves a human-readable contact name (saved WhatsApp name or PushName)
+// or group subject for the given JID without sending any read receipt or presence.
+func (c *Client) GetDisplayName(jidStr string) string {
+	trimmed := strings.TrimSpace(jidStr)
+	if trimmed == "" {
+		return ""
+	}
+	jid := parseJIDOrEmpty(trimmed)
+	key := trimmed
+	if !jid.IsEmpty() {
+		jid = jid.ToNonAD()
+		key = jid.String()
+	}
+
+	c.cacheMu.RLock()
+	cached := c.nameCache[key]
+	if cached == "" && key != trimmed {
+		cached = c.nameCache[trimmed]
+	}
+	c.cacheMu.RUnlock()
+	if cached != "" {
+		return cached
+	}
+
+	if jid.IsEmpty() {
+		return ""
+	}
+	ctx := context.Background()
+	if jid.Server == types.GroupServer {
+		return c.lookupGroupName(ctx, jid)
+	}
+
+	resolved := c.resolvePhoneJID(ctx, jid)
+	name := c.lookupContactName(ctx, "", resolved, jid)
+	if name != "" {
+		c.setCachedName(key, name)
+		c.setCachedName(resolved.String(), name)
+		return name
+	}
+	// Try read-only GetUserInfo as a fallback for Verified Business Name
+	_ = c.lookupUserBio(ctx, resolved, jid)
+	c.cacheMu.RLock()
+	fallbackName := c.nameCache[resolved.String()]
+	if fallbackName == "" {
+		fallbackName = c.nameCache[key]
+	}
+	c.cacheMu.RUnlock()
+	return fallbackName
+}
+
+// GetBio returns the WhatsApp profile About/Bio ("Status") for a user JID, or the group
+// description ("Topic") for a group JID, via read-only queries without sending read receipts.
+func (c *Client) GetBio(jidStr string) string {
+	trimmed := strings.TrimSpace(jidStr)
+	if trimmed == "" {
+		return ""
+	}
+	jid := parseJIDOrEmpty(trimmed)
+	key := trimmed
+	if !jid.IsEmpty() {
+		jid = jid.ToNonAD()
+		key = jid.String()
+	}
+
+	c.cacheMu.RLock()
+	fetched := c.bioFetched[key]
+	cached := c.bioCache[key]
+	c.cacheMu.RUnlock()
+	if fetched {
+		return cached
+	}
+
+	if jid.IsEmpty() {
+		return ""
+	}
+	ctx := context.Background()
+	if jid.Server == types.GroupServer {
+		_ = c.lookupGroupName(ctx, jid)
+		c.cacheMu.RLock()
+		groupBio := c.bioCache[key]
+		c.cacheMu.RUnlock()
+		return groupBio
+	}
+
+	resolved := c.resolvePhoneJID(ctx, jid)
+	return c.lookupUserBio(ctx, resolved, jid)
+}
+
+// ResolvePhone returns the international phone digits (e.g. "628123456789") for a user JID
+// or LID using WhatsApp's local LID->PN store. Returns "" for groups or unmapped LIDs.
+func (c *Client) ResolvePhone(jidStr string) string {
+	trimmed := strings.TrimSpace(jidStr)
+	if trimmed == "" {
+		return ""
+	}
+	jid := parseJIDOrEmpty(trimmed)
+	if jid.IsEmpty() {
+		return ""
+	}
+	clean := jid.ToNonAD()
+	if clean.Server == types.GroupServer {
+		return ""
+	}
+	if clean.Server == types.DefaultUserServer && clean.User != "" {
+		return clean.User
+	}
+
+	key := clean.String()
+	c.cacheMu.RLock()
+	cached := c.phoneCache[key]
+	c.cacheMu.RUnlock()
+	if cached != "" {
+		return cached
+	}
+
+	resolved := c.resolvePhoneJID(context.Background(), clean)
+	if resolved.Server == types.DefaultUserServer && resolved.User != "" {
+		c.setCachedPhone(key, resolved.User)
+		c.setCachedPhone(resolved.String(), resolved.User)
+		return resolved.User
+	}
+	return ""
 }
 
 // Connect establishes the connection to WhatsApp. If a linked session exists in the
@@ -653,6 +1047,12 @@ func (c *Client) rebuildLocked() error {
 	c.db = db
 	c.container = container
 	c.cli = cli
+	c.cacheMu.Lock()
+	c.nameCache = make(map[string]string)
+	c.phoneCache = make(map[string]string)
+	c.bioCache = make(map[string]string)
+	c.bioFetched = make(map[string]bool)
+	c.cacheMu.Unlock()
 	return nil
 }
 
