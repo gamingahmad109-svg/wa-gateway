@@ -24,6 +24,7 @@ import com.example.agent.storage.entity.ApprovalRequestEntity
 import com.example.agent.storage.entity.ContactRuleEntity
 import com.example.agent.storage.entity.MemoryItemEntity
 import com.example.agent.storage.entity.ScheduledTaskEntity
+import com.example.agent.storage.entity.SilentMessageEntity
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -68,9 +69,56 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
 
     // Agent Core States
     val isAgentAutoReply: StateFlow<Boolean> = agentBridge.isAutoReplyEnabled
+    val isSilentModeEnabled: StateFlow<Boolean> = agentBridge.isSilentModeEnabled
     val agentState: StateFlow<AgentState> = agentBridge.agentLoop.state
     val agentLastError: StateFlow<String?> = agentBridge.agentLoop.lastError
     val agentLogs: StateFlow<List<String>> = agentBridge.agentLoop.activityLogs
+
+    // ==================================================================================
+    // Silent / Spy Read Mode Inbox states
+    // ==================================================================================
+    val chatViewMode = MutableStateFlow(ChatViewMode.AGENT)
+    val silentFilter = MutableStateFlow(SilentInboxFilter.ALL)
+    val silentSearchQuery = MutableStateFlow("")
+    val selectedSilentChatJid = MutableStateFlow<String?>(null)
+    val silentReplyInput = MutableStateFlow("")
+
+    private val _isSendingSilentReply = MutableStateFlow(false)
+    val isSendingSilentReply: StateFlow<Boolean> = _isSendingSilentReply.asStateFlow()
+
+    private val _downloadingSilentMediaIds = MutableStateFlow<Set<String>>(emptySet())
+    val downloadingSilentMediaIds: StateFlow<Set<String>> = _downloadingSilentMediaIds.asStateFlow()
+
+    private val _silentStatusMessage = MutableStateFlow<String?>(null)
+    val silentStatusMessage: StateFlow<String?> = _silentStatusMessage.asStateFlow()
+
+    val silentConversations: StateFlow<List<SilentConversationSummary>> =
+        agentBridge.silentInboxRepository.conversationsFlow.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
+
+    val silentTotalUnread: StateFlow<Int> =
+        agentBridge.silentInboxRepository.totalLocalUnreadFlow.stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = 0
+        )
+
+    val selectedSilentMessages: StateFlow<List<SilentMessageEntity>> = selectedSilentChatJid
+        .flatMapLatest { jid ->
+            if (jid.isNullOrBlank()) {
+                flowOf(emptyList())
+            } else {
+                agentBridge.silentInboxRepository.messagesForChatFlow(jid)
+            }
+        }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5000),
+            initialValue = emptyList()
+        )
 
     /** Last model calls with latency + tokens (Developer panel). */
     val modelMetrics: StateFlow<List<AgentLoop.ModelCallMetric>> = agentBridge.modelMetrics
@@ -469,6 +517,110 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
         agentBridge.setAutoReplyEnabled(enabled)
     }
 
+    fun setSilentModeEnabled(enabled: Boolean) {
+        val disabledAutoReply = agentBridge.setSilentModeEnabled(enabled)
+        _silentStatusMessage.value = when {
+            enabled && disabledAutoReply ->
+                "Silent Mode aktif (Auto-Reply AI otomatis dimatikan). Membaca pesan tidak mengirim centang biru."
+            enabled ->
+                "Silent Mode aktif. Membaca pesan tidak akan mengirim centang biru."
+            else ->
+                "Silent Mode dimatikan. Pesan baru akan kembali mengirim centang biru normal."
+        }
+    }
+
+    fun toggleSilentMode() {
+        setSilentModeEnabled(!isSilentModeEnabled.value)
+    }
+
+    fun setChatViewMode(mode: ChatViewMode) {
+        chatViewMode.value = mode
+    }
+
+    fun openSilentInbox() {
+        chatViewMode.value = ChatViewMode.SILENT_INBOX
+    }
+
+    fun openSilentChat(chatJid: String) {
+        selectedSilentChatJid.value = chatJid
+        _silentStatusMessage.value = null
+        viewModelScope.launch {
+            agentBridge.silentInboxRepository.markChatReadLocally(chatJid)
+        }
+    }
+
+    fun closeSilentChat() {
+        selectedSilentChatJid.value = null
+        silentReplyInput.value = ""
+        _silentStatusMessage.value = null
+    }
+
+    fun hasDownloadableSilentMedia(messageId: String): Boolean =
+        agentBridge.silentInboxRepository.hasDownloadablePayload(messageId)
+
+    fun downloadSilentMedia(message: SilentMessageEntity) {
+        if (_downloadingSilentMediaIds.value.contains(message.id)) return
+        viewModelScope.launch {
+            _downloadingSilentMediaIds.value = _downloadingSilentMediaIds.value + message.id
+            val result = agentBridge.silentInboxRepository.downloadMediaLocally(message)
+            _downloadingSilentMediaIds.value = _downloadingSilentMediaIds.value - message.id
+            result.fold(
+                onSuccess = { file ->
+                    _silentStatusMessage.value = "Media diunduh lokal (${file.name}) tanpa mengirim centang biru."
+                },
+                onFailure = { err ->
+                    _silentStatusMessage.value = err.message ?: "Gagal mengunduh media secara lokal."
+                }
+            )
+        }
+    }
+
+    fun sendSilentReply() {
+        val chatJid = selectedSilentChatJid.value ?: return
+        val text = silentReplyInput.value.trim()
+        if (text.isEmpty() || _isSendingSilentReply.value) return
+
+        viewModelScope.launch {
+            _isSendingSilentReply.value = true
+            _silentStatusMessage.value = null
+            val result = agentBridge.silentInboxRepository.replyAndRestoreReadReceipts(chatJid, text)
+            _isSendingSilentReply.value = false
+            result.fold(
+                onSuccess = {
+                    silentReplyInput.value = ""
+                    _silentStatusMessage.value = "Balasan terkirim — status dibaca chat ini kembali normal (centang biru)."
+                },
+                onFailure = { err ->
+                    _silentStatusMessage.value = err.message ?: "Gagal mengirim balasan ke WhatsApp."
+                }
+            )
+        }
+    }
+
+    fun deleteSilentChat(chatJid: String) {
+        viewModelScope.launch {
+            agentBridge.silentInboxRepository.deleteChat(chatJid)
+            if (selectedSilentChatJid.value == chatJid) {
+                selectedSilentChatJid.value = null
+                silentReplyInput.value = ""
+            }
+            _silentStatusMessage.value = "Riwayat lokal percakapan dihapus."
+        }
+    }
+
+    fun clearAllSilentInbox() {
+        viewModelScope.launch {
+            agentBridge.silentInboxRepository.clearAll()
+            selectedSilentChatJid.value = null
+            silentReplyInput.value = ""
+            _silentStatusMessage.value = "Seluruh riwayat lokal Silent Inbox dibersihkan."
+        }
+    }
+
+    fun clearSilentStatusMessage() {
+        _silentStatusMessage.value = null
+    }
+
     fun setUseEchoFallback(useEcho: Boolean) {
         agentBridge.setUseEchoFallback(useEcho)
     }
@@ -647,4 +799,9 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
 enum class PairingMode {
     QR,
     CODE
+}
+
+enum class ChatViewMode {
+    AGENT,
+    SILENT_INBOX
 }

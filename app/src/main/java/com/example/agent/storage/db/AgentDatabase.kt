@@ -15,6 +15,7 @@ import com.example.agent.storage.dao.ContactRuleDao
 import com.example.agent.storage.dao.McpServerDao
 import com.example.agent.storage.dao.MemoryItemDao
 import com.example.agent.storage.dao.ScheduledTaskDao
+import com.example.agent.storage.dao.SilentMessageDao
 import com.example.agent.storage.entity.AgentConfigEntity
 import com.example.agent.storage.entity.AgentMessageEntity
 import com.example.agent.storage.entity.AgentSessionEntity
@@ -24,6 +25,7 @@ import com.example.agent.storage.entity.ContactRuleEntity
 import com.example.agent.storage.entity.McpServerEntity
 import com.example.agent.storage.entity.MemoryItemEntity
 import com.example.agent.storage.entity.ScheduledTaskEntity
+import com.example.agent.storage.entity.SilentMessageEntity
 
 @Database(
     entities = [
@@ -35,9 +37,10 @@ import com.example.agent.storage.entity.ScheduledTaskEntity
         ApprovalRequestEntity::class,
         ScheduledTaskEntity::class,
         AgentTaskEntity::class,
-        McpServerEntity::class
+        McpServerEntity::class,
+        SilentMessageEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class AgentDatabase : RoomDatabase() {
@@ -51,6 +54,7 @@ abstract class AgentDatabase : RoomDatabase() {
     abstract fun scheduledTaskDao(): ScheduledTaskDao
     abstract fun agentTaskDao(): AgentTaskDao
     abstract fun mcpServerDao(): McpServerDao
+    abstract fun silentMessageDao(): SilentMessageDao
 
     companion object {
         @Volatile
@@ -169,6 +173,28 @@ abstract class AgentDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v5 -> v6: Silent / Spy Read Mode flag on agent_configs plus the dedicated
+         * silent_messages table for reading incoming WhatsApp messages without blue ticks.
+         */
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `agent_configs` ADD COLUMN `silentModeEnabled` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `silent_messages` (`id` TEXT NOT NULL, `chatJid` TEXT NOT NULL, " +
+                        "`senderJid` TEXT NOT NULL, `isGroup` INTEGER NOT NULL, `whatsappMessageId` TEXT NOT NULL, " +
+                        "`content` TEXT NOT NULL, `mediaType` TEXT NOT NULL, `mimeType` TEXT NOT NULL, " +
+                        "`fileName` TEXT NOT NULL, `localMediaPath` TEXT NOT NULL, `isOutgoing` INTEGER NOT NULL, " +
+                        "`isReadLocally` INTEGER NOT NULL, `readReceiptSent` INTEGER NOT NULL, " +
+                        "`timestamp` INTEGER NOT NULL, PRIMARY KEY(`id`))"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_silent_messages_chatJid` ON `silent_messages` (`chatJid`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_silent_messages_timestamp` ON `silent_messages` (`timestamp`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_silent_messages_isReadLocally` ON `silent_messages` (`isReadLocally`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_silent_messages_readReceiptSent` ON `silent_messages` (`readReceiptSent`)")
+            }
+        }
+
         fun getInstance(context: Context): AgentDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -176,7 +202,7 @@ abstract class AgentDatabase : RoomDatabase() {
                     AgentDatabase::class.java,
                     "agent_database.db"
                 )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                 .build()
                 .also { INSTANCE = it }
             }

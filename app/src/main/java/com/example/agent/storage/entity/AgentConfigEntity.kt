@@ -46,6 +46,9 @@ data class AgentConfigEntity(
     /** `SiteCredentialStore` blob, encrypted with SecretCipher (never plaintext). */
     val browserSites: String = "",
     val browserUserAgent: String = "",
+    // --- Silent / Spy Read Mode -----------------------------------------------------
+    /** When true, incoming WhatsApp read receipts (markRead) and typing indicators are withheld. */
+    val silentModeEnabled: Boolean = false,
     val updatedAt: Long = System.currentTimeMillis()
 ) {
     companion object {

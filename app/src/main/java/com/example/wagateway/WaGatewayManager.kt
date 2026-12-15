@@ -31,10 +31,12 @@ interface OutgoingMessageSender {
     suspend fun editText(target: String, messageId: String, text: String): Result<Unit>
 }
 
-class WaGatewayManager private constructor(context: Context) : WaEventListener, OutgoingMessageSender {
+class WaGatewayManager private constructor(context: Context) :
+    WaEventListener, OutgoingMessageSender, SilentGatewayOperations {
 
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val silentPrefs = appContext.getSharedPreferences(SILENT_PREFS_NAME, Context.MODE_PRIVATE)
 
     private var client: Client? = null
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -58,6 +60,29 @@ class WaGatewayManager private constructor(context: Context) : WaEventListener, 
 
     private val _isConnected = MutableStateFlow(false)
     val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
+
+    override val isGatewayConnected: Boolean
+        get() = client?.isConnected == true || _isConnected.value
+
+    /**
+     * Loaded synchronously from SharedPreferences BEFORE initClient/connect runs,
+     * preventing any startup race where queued messages get auto-marked as read
+     * before Room finishes loading AgentConfigEntity.
+     */
+    private val _isSilentMode = MutableStateFlow(
+        silentPrefs.getBoolean(KEY_SILENT_MODE_ENABLED, false)
+    )
+    val isSilentMode: StateFlow<Boolean> = _isSilentMode.asStateFlow()
+
+    fun setSilentMode(enabled: Boolean) {
+        if (_isSilentMode.value == enabled) return
+        _isSilentMode.value = enabled
+        silentPrefs.edit().putBoolean(KEY_SILENT_MODE_ENABLED, enabled).apply()
+        addLog(
+            if (enabled) "Silent Read Mode AKTIF — read receipt (centang biru) & status mengetik ditahan."
+            else "Silent Read Mode NONAKTIF — read receipt kembali normal untuk pesan baru."
+        )
+    }
 
     private val _messages = MutableStateFlow<List<WaMessage>>(emptyList())
     val messages: StateFlow<List<WaMessage>> = _messages.asStateFlow()
@@ -281,7 +306,7 @@ class WaGatewayManager private constructor(context: Context) : WaEventListener, 
      * Downloads and decrypts a received media payload (the bytes delivered to
      * [IncomingMediaListener]). Returns the raw file bytes.
      */
-    suspend fun downloadMedia(payload: ByteArray): Result<ByteArray> = withContext(Dispatchers.IO) {
+    override suspend fun downloadMedia(payload: ByteArray): Result<ByteArray> = withContext(Dispatchers.IO) {
         try {
             val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
             Result.success(c.downloadMedia(payload))
@@ -291,8 +316,20 @@ class WaGatewayManager private constructor(context: Context) : WaEventListener, 
         }
     }
 
-    /** Sends a read receipt (centang biru) for an incoming message. */
-    suspend fun markRead(chat: String, sender: String, messageId: String): Result<Unit> =
+    /** Sends a read receipt (centang biru) for an incoming message when Silent Mode is OFF. */
+    suspend fun markRead(chat: String, sender: String, messageId: String): Result<Unit> {
+        if (_isSilentMode.value) {
+            return Result.success(Unit)
+        }
+        return markReadExplicit(chat, sender, messageId)
+    }
+
+    /**
+     * Explicitly sends a WhatsApp read receipt (centang biru) even while Silent Mode is ON.
+     * Used exclusively when the user chooses to reply to a conversation from Silent Reader
+     * so that conversation transitions back to normal read state.
+     */
+    override suspend fun markReadExplicit(chat: String, sender: String, messageId: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             try {
                 val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
@@ -306,8 +343,9 @@ class WaGatewayManager private constructor(context: Context) : WaEventListener, 
             }
         }
 
-    /** Shows or clears the "typing..." indicator in a chat. Best effort. */
+    /** Shows or clears the "typing..." indicator in a chat. Suppressed while Silent Mode is active. */
     fun setTyping(chat: String, typing: Boolean) {
+        if (_isSilentMode.value && typing) return
         scope.launch(Dispatchers.IO) {
             try {
                 val c = client ?: return@launch
@@ -406,10 +444,10 @@ class WaGatewayManager private constructor(context: Context) : WaEventListener, 
             _messages.value = listOf(msg) + _messages.value
             addLog("Received message from $sender${if (isGroup) " in group $chat" else ""}")
 
-            // Mark as read in parallel: WhatsApp only shows blue ticks once the receipt
-            // has been acknowledged by the server.
-            if (messageId.isNotBlank()) {
-                markRead(chat.ifBlank { sender }, sender, messageId)
+            // Mark as read only when Silent Read Mode is OFF.
+            // When Silent Mode is ON, read receipts (centang biru) are withheld until the user replies.
+            if (messageId.isNotBlank() && !_isSilentMode.value) {
+                markReadExplicit(chat.ifBlank { sender }, sender, messageId)
                     .onFailure { addLog("Read receipt failed for $messageId: ${it.message}") }
             }
 
@@ -451,8 +489,8 @@ class WaGatewayManager private constructor(context: Context) : WaEventListener, 
             _mediaMessages.value = listOf(media) + _mediaMessages.value.take(49)
             addLog("Received $mediaType media from $sender (${payload.size} B protobuf)")
 
-            if (messageId.isNotBlank()) {
-                markRead(media.chat, sender, messageId)
+            if (messageId.isNotBlank() && !_isSilentMode.value) {
+                markReadExplicit(media.chat, sender, messageId)
                     .onFailure { addLog("Read receipt failed for media $messageId: ${it.message}") }
             }
 
@@ -467,6 +505,9 @@ class WaGatewayManager private constructor(context: Context) : WaEventListener, 
     }
 
     companion object {
+        private const val SILENT_PREFS_NAME = "wa_gateway_silent_prefs"
+        private const val KEY_SILENT_MODE_ENABLED = "silent_mode_enabled"
+
         @Volatile
         private var instance: WaGatewayManager? = null
 

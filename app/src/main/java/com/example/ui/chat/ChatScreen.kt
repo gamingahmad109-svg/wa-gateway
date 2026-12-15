@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.CircularProgressIndicator
@@ -78,6 +79,8 @@ import com.example.agent.model.AgentMessage
 import com.example.agent.model.AgentRole
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.theme.AgentEmerald
+import com.example.ui.theme.AgentSilentIndigo
+import com.example.wagateway.ChatViewMode
 import com.example.wagateway.WaGatewayViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -96,6 +99,9 @@ fun ChatScreen(
     val agentActivity by viewModel.agentCurrentActivity.collectAsState()
     val isTesting by viewModel.isTestingAgent.collectAsState()
     val chatInput by viewModel.chatInputText.collectAsState()
+    val chatViewMode by viewModel.chatViewMode.collectAsState()
+    val silentTotalUnread by viewModel.silentTotalUnread.collectAsState()
+    val isSilentMode by viewModel.isSilentModeEnabled.collectAsState()
     val isBusy = isTesting || agentState.isBusy
 
     val clipboardManager = LocalClipboardManager.current
@@ -115,6 +121,52 @@ fun ChatScreen(
             .navigationBarsPadding()
             .imePadding()
     ) {
+        // Top Mode Switcher: Agent AI vs Silent Inbox
+        Surface(
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ChatModeTabButton(
+                    selected = chatViewMode == ChatViewMode.AGENT,
+                    label = "Agent AI",
+                    icon = Icons.Default.SmartToy,
+                    accentColor = MaterialTheme.colorScheme.primary,
+                    badgeCount = 0,
+                    onClick = { viewModel.setChatViewMode(ChatViewMode.AGENT) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("chat_mode_agent")
+                )
+                ChatModeTabButton(
+                    selected = chatViewMode == ChatViewMode.SILENT_INBOX,
+                    label = if (isSilentMode) "Silent Inbox · ON" else "Silent Inbox",
+                    icon = Icons.Default.VisibilityOff,
+                    accentColor = AgentSilentIndigo,
+                    badgeCount = silentTotalUnread,
+                    onClick = { viewModel.setChatViewMode(ChatViewMode.SILENT_INBOX) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("chat_mode_silent")
+                )
+            }
+        }
+
+        if (chatViewMode == ChatViewMode.SILENT_INBOX) {
+            SilentInboxPanel(
+                viewModel = viewModel,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            )
+            return@Column
+        }
+
         // Sessions Selector Bar
         Surface(
             tonalElevation = 1.dp,
@@ -380,6 +432,64 @@ fun ChatScreen(
                             modifier = Modifier.size(20.dp)
                         )
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatModeTabButton(
+    selected: Boolean,
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    accentColor: Color,
+    badgeCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) accentColor.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        modifier = modifier.height(40.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1
+            )
+            if (badgeCount > 0) {
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(accentColor)
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }

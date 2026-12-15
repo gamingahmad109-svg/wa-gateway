@@ -25,6 +25,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,11 +54,18 @@ fun MainAppScreen(
 ) {
     var currentTab by remember { mutableStateOf(MainTab.HOME) }
     var currentSubScreen by remember { mutableStateOf<SubScreen>(SubScreen.None) }
+    val selectedSilentChatJid by viewModel.selectedSilentChatJid.collectAsState()
 
     // Android System Back Handling
-    BackHandler(enabled = currentSubScreen != SubScreen.None || currentTab != MainTab.HOME) {
+    BackHandler(
+        enabled = currentSubScreen != SubScreen.None ||
+            (currentTab == MainTab.CHAT && selectedSilentChatJid != null) ||
+            currentTab != MainTab.HOME
+    ) {
         if (currentSubScreen != SubScreen.None) {
             currentSubScreen = SubScreen.None
+        } else if (currentTab == MainTab.CHAT && selectedSilentChatJid != null) {
+            viewModel.closeSilentChat()
         } else if (currentTab != MainTab.HOME) {
             currentTab = MainTab.HOME
         }
@@ -141,6 +149,10 @@ fun MainAppScreen(
                         HomeScreen(
                             viewModel = viewModel,
                             onNavigateToChat = { currentTab = MainTab.CHAT },
+                            onNavigateToSilentInbox = {
+                                viewModel.openSilentInbox()
+                                currentTab = MainTab.CHAT
+                            },
                             onNavigateToGateway = { currentSubScreen = SubScreen.Gateway },
                             onNavigateToSettings = { currentTab = MainTab.SETTINGS },
                             onNavigateToTasks = { currentTab = MainTab.TASKS }

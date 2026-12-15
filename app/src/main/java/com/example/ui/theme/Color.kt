@@ -15,6 +15,8 @@ val AgentEmerald = Color(0xFF10B981)
 val AgentEmeraldDark = Color(0xFF059669)
 val AgentEmeraldLight = Color(0xFF34D399)
 val AgentWhatsAppGreen = Color(0xFF25D366)
+val AgentSilentIndigo = Color(0xFF6366F1)
+val AgentSilentIndigoDark = Color(0xFF4F46E5)
 
 val AgentDarkBackground = Color(0xFF0B0F19)
 val AgentDarkSurface = Color(0xFF131B2A)

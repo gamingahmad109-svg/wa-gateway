@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.SmartToy
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Psychology
@@ -56,6 +57,7 @@ import com.example.ui.components.CompactCard
 import com.example.ui.components.ConnectionStatusBadge
 import com.example.ui.components.SectionHeader
 import com.example.ui.theme.AgentEmerald
+import com.example.ui.theme.AgentSilentIndigo
 import com.example.ui.theme.AgentWhatsAppGreen
 import com.example.wagateway.WaGatewayViewModel
 
@@ -63,6 +65,7 @@ import com.example.wagateway.WaGatewayViewModel
 fun HomeScreen(
     viewModel: WaGatewayViewModel,
     onNavigateToChat: () -> Unit,
+    onNavigateToSilentInbox: () -> Unit = onNavigateToChat,
     onNavigateToGateway: () -> Unit,
     onNavigateToSettings: () -> Unit,
     onNavigateToTasks: () -> Unit,
@@ -70,6 +73,8 @@ fun HomeScreen(
 ) {
     val agentState by viewModel.agentState.collectAsState()
     val isAutoReply by viewModel.isAgentAutoReply.collectAsState()
+    val isSilentMode by viewModel.isSilentModeEnabled.collectAsState()
+    val silentTotalUnread by viewModel.silentTotalUnread.collectAsState()
     val isConnected by viewModel.isConnected.collectAsState()
     val connectionStatus by viewModel.connectionStatus.collectAsState()
     val modelId by viewModel.agentModelId.collectAsState()
@@ -215,6 +220,122 @@ fun HomeScreen(
                             checkedTrackColor = AgentEmerald
                         )
                     )
+                }
+            }
+        }
+
+        // 1b. Silent / Spy Read Mode Card
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("home_silent_mode_card"),
+            shape = RoundedCornerShape(14.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface
+            ),
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
+            border = CardDefaults.outlinedCardBorder().copy(
+                brush = androidx.compose.ui.graphics.SolidColor(
+                    if (isSilentMode) AgentSilentIndigo.copy(alpha = 0.45f)
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+                )
+            )
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(AgentSilentIndigo.copy(alpha = 0.14f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VisibilityOff,
+                                contentDescription = null,
+                                tint = AgentSilentIndigo,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                text = "Silent Read Mode",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = if (isSilentMode) {
+                                    "Aktif • Baca tanpa centang biru (Auto-Reply dijeda)"
+                                } else {
+                                    "Nonaktif • Centang biru dikirim normal"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isSilentMode) AgentSilentIndigo else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Switch(
+                        checked = isSilentMode,
+                        onCheckedChange = { viewModel.setSilentModeEnabled(it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AgentSilentIndigo
+                        ),
+                        modifier = Modifier.testTag("home_silent_mode_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Divider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.15f))
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onNavigateToSilentInbox() }
+                        .padding(vertical = 4.dp)
+                        .testTag("home_open_silent_inbox"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (silentTotalUnread > 0) {
+                                "$silentTotalUnread pesan masuk belum dibaca"
+                            } else {
+                                "Buka Silent Inbox (Pribadi & Grup)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium,
+                            color = if (silentTotalUnread > 0) AgentSilentIndigo else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "Baca",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AgentSilentIndigo
+                        )
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = "Buka Silent Inbox",
+                            tint = AgentSilentIndigo,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
         }

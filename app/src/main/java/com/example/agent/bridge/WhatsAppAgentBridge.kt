@@ -76,6 +76,7 @@ import com.example.agent.model.ApprovalAwareTool
 import com.example.agent.terminal.TerminalManager
 import com.example.agent.workspace.Workspace
 import com.example.wagateway.OutgoingMessageSender
+import com.example.wagateway.SilentInboxRepository
 import com.example.wagateway.WaGatewayManager
 import com.example.wagateway.WaMediaMessage
 import kotlinx.coroutines.CoroutineScope
@@ -330,6 +331,17 @@ class WhatsAppAgentBridge private constructor(
     private val _isAutoReplyEnabled = MutableStateFlow(false)
     val isAutoReplyEnabled: StateFlow<Boolean> = _isAutoReplyEnabled.asStateFlow()
 
+    /** Silent / Spy Read Mode: withholds read receipts (blue ticks) & typing, disables Auto-Reply. */
+    private val _isSilentModeEnabled = MutableStateFlow(gatewayManager.isSilentMode.value)
+    val isSilentModeEnabled: StateFlow<Boolean> = _isSilentModeEnabled.asStateFlow()
+
+    /** Persistent local inbox capturing all incoming WhatsApp messages (private + group, text + media). */
+    val silentInboxRepository: SilentInboxRepository = SilentInboxRepository(
+        dao = AgentDatabase.getInstance(context).silentMessageDao(),
+        gatewayOps = gatewayManager,
+        mediaDir = File(context.filesDir, "silent_media")
+    )
+
     /** Periodic self-reflection (runs as a scheduled task so it survives restarts). */
     private val _autoReflectEnabled = MutableStateFlow(false)
     val autoReflectEnabled: StateFlow<Boolean> = _autoReflectEnabled.asStateFlow()
@@ -357,7 +369,11 @@ class WhatsAppAgentBridge private constructor(
             try {
                 val saved = sessionRepository.getConfig()
                 if (saved != null) {
-                    _isAutoReplyEnabled.value = saved.isAutoReplyEnabled
+                    val effectiveSilent = saved.silentModeEnabled
+                    val effectiveAutoReply = if (effectiveSilent) false else saved.isAutoReplyEnabled
+                    _isSilentModeEnabled.value = effectiveSilent
+                    gatewayManager.setSilentMode(effectiveSilent)
+                    _isAutoReplyEnabled.value = effectiveAutoReply
                     _useEchoFallback.value = saved.useEchoFallback
                     _whitelistMode.value = saved.whitelistMode
                     _longTermMemoryEnabled.value = saved.longTermMemoryEnabled
@@ -378,7 +394,7 @@ class WhatsAppAgentBridge private constructor(
                     )
                     systemPrompt.value = saved.systemPrompt
                     agentLoop.agent = agentLoop.agent.copy(
-                        enabled = saved.isAutoReplyEnabled,
+                        enabled = effectiveAutoReply,
                         systemPrompt = saved.systemPrompt,
                         modelId = saved.modelId
                     )
@@ -613,9 +629,33 @@ class WhatsAppAgentBridge private constructor(
     }
 
     fun setAutoReplyEnabled(enabled: Boolean) {
+        if (enabled && _isSilentModeEnabled.value) {
+            _isSilentModeEnabled.value = false
+            gatewayManager.setSilentMode(false)
+            agentLoop.log("SILENT_MODE_OFF", "Silent Mode dimatikan otomatis karena Auto-Reply diaktifkan.")
+        }
         _isAutoReplyEnabled.value = enabled
         agentLoop.agent = agentLoop.agent.copy(enabled = enabled)
         persistConfig()
+    }
+
+    /**
+     * Toggles Silent / Spy Read Mode. When turned ON, Auto-Reply AI is automatically
+     * disabled so no outgoing messages or typing indicators leak to senders.
+     * @return true if Auto-Reply was automatically turned off as part of enabling Silent Mode.
+     */
+    fun setSilentModeEnabled(enabled: Boolean): Boolean {
+        _isSilentModeEnabled.value = enabled
+        gatewayManager.setSilentMode(enabled)
+        var disabledAutoReply = false
+        if (enabled && _isAutoReplyEnabled.value) {
+            _isAutoReplyEnabled.value = false
+            agentLoop.agent = agentLoop.agent.copy(enabled = false)
+            disabledAutoReply = true
+            agentLoop.log("AUTO_REPLY_PAUSED", "Auto-Reply dinonaktifkan otomatis karena Silent Mode aktif.")
+        }
+        persistConfig()
+        return disabledAutoReply
     }
 
     fun setUseEchoFallback(useEcho: Boolean) {
@@ -822,6 +862,7 @@ class WhatsAppAgentBridge private constructor(
                         browserEnabled = _browserEnabled.value,
                         browserSites = SecretCipher.encrypt(SiteCredentialStore.encode(_browserSites.value)),
                         browserUserAgent = _browserUserAgent.value,
+                        silentModeEnabled = _isSilentModeEnabled.value,
                         updatedAt = System.currentTimeMillis()
                     )
                 )
@@ -843,7 +884,28 @@ class WhatsAppAgentBridge private constructor(
         messageId: String,
         timestamp: Long
     ) {
-        if (!_isAutoReplyEnabled.value) return
+        // Always capture incoming text messages (private & group) into the local Silent Inbox
+        // so the user can read them without opening official WhatsApp.
+        if (text.isNotBlank() && (chat.isNotBlank() || sender.isNotBlank())) {
+            val receiptWasSent = !gatewayManager.isSilentMode.value && messageId.isNotBlank()
+            scope.launch {
+                try {
+                    silentInboxRepository.recordIncomingText(
+                        sender = sender,
+                        chat = chat,
+                        isGroup = isGroup,
+                        text = text,
+                        whatsappMessageId = messageId,
+                        timestamp = timestamp,
+                        readReceiptSent = receiptWasSent
+                    )
+                } catch (_: Exception) {
+                    // Best-effort local capture
+                }
+            }
+        }
+
+        if (_isSilentModeEnabled.value || !_isAutoReplyEnabled.value) return
         if (text.isBlank() || sender.isBlank()) return
 
         // Group auto-reply is intentionally out of scope for now: the agent must not
@@ -1219,7 +1281,21 @@ class WhatsAppAgentBridge private constructor(
     // ==================================================================================
 
     private fun handleIncomingMedia(media: WaMediaMessage) {
-        if (!_isAutoReplyEnabled.value) return
+        // Always capture incoming media metadata (private & group) into the local Silent Inbox
+        // without triggering markRead when Silent Mode is ON.
+        val receiptWasSent = !gatewayManager.isSilentMode.value && media.messageId.isNotBlank()
+        scope.launch {
+            try {
+                silentInboxRepository.recordIncomingMedia(
+                    media = media,
+                    readReceiptSent = receiptWasSent
+                )
+            } catch (_: Exception) {
+                // Best-effort local capture
+            }
+        }
+
+        if (_isSilentModeEnabled.value || !_isAutoReplyEnabled.value) return
         if (media.isGroup) return
 
         val contactId = agentIdFromJid(media.chat)

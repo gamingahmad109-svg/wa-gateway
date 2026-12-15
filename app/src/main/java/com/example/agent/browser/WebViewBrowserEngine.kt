@@ -141,7 +141,8 @@ class WebViewBrowserEngine(
                 detail: RenderProcessGoneDetail?
             ): Boolean {
                 rendererRestarts += 1
-                val cause = if (detail?.didCrash() == true) "crash" else "dihentikan sistem (memori rendah)"
+                val didCrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail?.didCrash() == true
+                val cause = if (didCrash) "crash" else "dihentikan sistem (memori rendah)"
                 lastError = "Renderer WebView $cause; sesi dibangun ulang ($rendererRestarts/$MAX_RENDERER_RECOVERIES)."
                 pageLoaded?.complete(Unit)
                 if (view != null) {
