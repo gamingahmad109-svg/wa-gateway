@@ -13,6 +13,7 @@
 # part of a binary contract that R8 cannot see: renaming `wagateway.Client`, the listener
 # interface, or the method that implements it produces an app that compiles and then dies at
 # runtime with NoSuchMethodError.
+-keep class go.** { *; }
 -keep class wagateway.** { *; }
 -keep class * implements wagateway.WaEventListener { *; }
 

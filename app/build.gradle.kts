@@ -5,9 +5,27 @@ plugins {
   alias(libs.plugins.roborazzi)
 }
 
+val waGatewayAar = file("libs/wagateway.aar")
+val hasWaGatewayAar = waGatewayAar.isFile && waGatewayAar.length() > 0L
+val requireRealWaGatewayAar =
+  providers.environmentVariable("CI").orNull.equals("true", ignoreCase = true) ||
+    providers.gradleProperty("requireWaGatewayAar").orNull.equals("true", ignoreCase = true)
+
+if (!hasWaGatewayAar && requireRealWaGatewayAar) {
+  error(
+    "Missing app/libs/wagateway.aar in CI build. Refusing to build APK with stub WhatsApp gateway."
+  )
+}
+
 android {
   namespace = "com.example"
   compileSdk { version = release(36) { minorApiLevel = 1 } }
+
+  if (!hasWaGatewayAar) {
+    // Compile-only fallback for local/sandbox environments without Go/gomobile.
+    // Excluded automatically whenever app/libs/wagateway.aar exists so there are no duplicate classes.
+    sourceSets.getByName("main").kotlin.directories.add("src/wagatewayStub/java")
+  }
 
   defaultConfig {
     applicationId = "com.aistudio.wagateway.qnzr"
@@ -81,6 +99,9 @@ android {
 // Some unused dependencies are kept commented out below instead of being removed,
 // so they can be added back easily when the feature that needs them is built.
 dependencies {
+  if (hasWaGatewayAar) {
+    implementation(files(waGatewayAar))
+  }
   implementation("com.google.zxing:core:3.5.3")
 
   implementation(platform(libs.androidx.compose.bom))

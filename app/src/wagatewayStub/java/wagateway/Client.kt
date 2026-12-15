@@ -2,6 +2,10 @@ package wagateway
 
 import java.util.UUID
 
+/**
+ * Compile-only fallback stub used ONLY when `app/libs/wagateway.aar` is absent.
+ * Excluded automatically whenever `app/libs/wagateway.aar` is present (including CI).
+ */
 class Client(
     private val dbPath: String,
     private val listener: WaEventListener?

@@ -89,6 +89,18 @@ jobs:
       - name: Assemble debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
 
+      - name: Verify wagateway native library in APK
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          echo "APK      : $APK"
+          echo "APK size : $(du -h "$APK" | cut -f1)"
+          if ! unzip -l "$APK" | grep -q 'lib/.*/libgojni\.so'; then
+            echo "::error::libgojni.so is missing from $APK — wagateway.aar was not bundled!"
+            exit 1
+          fi
+          echo "Native libs bundled:"
+          unzip -l "$APK" | grep 'libgojni\.so'
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v7
         with:

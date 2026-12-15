@@ -1,5 +1,9 @@
 package wagateway
 
+/**
+ * Compile-only fallback stub used ONLY when `app/libs/wagateway.aar` is absent.
+ * Excluded automatically whenever `app/libs/wagateway.aar` is present.
+ */
 interface WaEventListener {
     fun onQRCode(code: String)
     fun onPairingCode(code: String)
