@@ -29,6 +29,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -63,6 +64,14 @@ fun MainAppScreen(
     var currentSubScreen by remember { mutableStateOf<SubScreen>(SubScreen.None) }
     val selectedSilentChatJid by viewModel.selectedSilentChatJid.collectAsState()
     val silentTotalUnread by viewModel.silentTotalUnread.collectAsState()
+    val silentOpenRequestCount by viewModel.silentOpenRequestCount.collectAsState()
+
+    LaunchedEffect(silentOpenRequestCount) {
+        if (silentOpenRequestCount > 0) {
+            currentSubScreen = SubScreen.None
+            currentTab = MainTab.CHAT
+        }
+    }
 
     // Android System Back Handling
     BackHandler(

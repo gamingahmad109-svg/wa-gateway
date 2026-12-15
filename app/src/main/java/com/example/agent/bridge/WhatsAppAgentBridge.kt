@@ -77,6 +77,8 @@ import com.example.agent.terminal.TerminalManager
 import com.example.agent.workspace.Workspace
 import com.example.wagateway.OutgoingMessageSender
 import com.example.wagateway.SilentInboxRepository
+import com.example.wagateway.SilentInboxWidgetProvider
+import com.example.wagateway.SilentNotificationHelper
 import com.example.wagateway.WaGatewayManager
 import com.example.wagateway.WaMediaMessage
 import kotlinx.coroutines.CoroutineScope
@@ -655,6 +657,7 @@ class WhatsAppAgentBridge private constructor(
             agentLoop.log("AUTO_REPLY_PAUSED", "Auto-Reply dinonaktifkan otomatis karena Silent Mode aktif.")
         }
         persistConfig()
+        SilentInboxWidgetProvider.requestUpdate(context)
         return disabledAutoReply
     }
 
@@ -887,10 +890,11 @@ class WhatsAppAgentBridge private constructor(
         // Always capture incoming text messages (private & group) into the local Silent Inbox
         // so the user can read them without opening official WhatsApp.
         if (text.isNotBlank() && (chat.isNotBlank() || sender.isNotBlank())) {
-            val receiptWasSent = !gatewayManager.isSilentMode.value && messageId.isNotBlank()
+            val isSilent = gatewayManager.isSilentMode.value
+            val receiptWasSent = !isSilent && messageId.isNotBlank()
             scope.launch {
                 try {
-                    silentInboxRepository.recordIncomingText(
+                    val saved = silentInboxRepository.recordIncomingText(
                         sender = sender,
                         chat = chat,
                         isGroup = isGroup,
@@ -899,6 +903,11 @@ class WhatsAppAgentBridge private constructor(
                         timestamp = timestamp,
                         readReceiptSent = receiptWasSent
                     )
+                    if (isSilent) {
+                        val unreadInChat = silentInboxRepository.getUnreadMessagesForChat(saved.chatJid)
+                        SilentNotificationHelper.notifyIncomingSilentMessage(context, saved, unreadInChat)
+                    }
+                    SilentInboxWidgetProvider.requestUpdate(context)
                 } catch (_: Exception) {
                     // Best-effort local capture
                 }
@@ -1284,13 +1293,19 @@ class WhatsAppAgentBridge private constructor(
     private fun handleIncomingMedia(media: WaMediaMessage) {
         // Always capture incoming media metadata (private & group) into the local Silent Inbox
         // without triggering markRead when Silent Mode is ON.
-        val receiptWasSent = !gatewayManager.isSilentMode.value && media.messageId.isNotBlank()
+        val isSilent = gatewayManager.isSilentMode.value
+        val receiptWasSent = !isSilent && media.messageId.isNotBlank()
         scope.launch {
             try {
-                silentInboxRepository.recordIncomingMedia(
+                val saved = silentInboxRepository.recordIncomingMedia(
                     media = media,
                     readReceiptSent = receiptWasSent
                 )
+                if (isSilent) {
+                    val unreadInChat = silentInboxRepository.getUnreadMessagesForChat(saved.chatJid)
+                    SilentNotificationHelper.notifyIncomingSilentMessage(context, saved, unreadInChat)
+                }
+                SilentInboxWidgetProvider.requestUpdate(context)
             } catch (_: Exception) {
                 // Best-effort local capture
             }

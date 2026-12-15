@@ -94,6 +94,10 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
     private val _silentStatusMessage = MutableStateFlow<String?>(null)
     val silentStatusMessage: StateFlow<String?> = _silentStatusMessage.asStateFlow()
 
+    /** Incremented when a notification or home screen widget requests opening Silent Inbox directly. */
+    private val _silentOpenRequestCount = MutableStateFlow(0)
+    val silentOpenRequestCount: StateFlow<Int> = _silentOpenRequestCount.asStateFlow()
+
     val silentConversations: StateFlow<List<SilentConversationSummary>> =
         agentBridge.silentInboxRepository.conversationsFlow.stateIn(
             scope = viewModelScope,
@@ -542,11 +546,22 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
         chatViewMode.value = ChatViewMode.SILENT_INBOX
     }
 
+    /** Deep-link entry point called when tapping a Silent Mode notification or Home Screen Widget item. */
+    fun openSilentFromExternal(chatJid: String?) {
+        chatViewMode.value = ChatViewMode.SILENT_INBOX
+        if (!chatJid.isNullOrBlank()) {
+            openSilentChat(chatJid)
+        }
+        _silentOpenRequestCount.value = _silentOpenRequestCount.value + 1
+    }
+
     fun openSilentChat(chatJid: String) {
         selectedSilentChatJid.value = chatJid
         _silentStatusMessage.value = null
+        SilentNotificationHelper.cancelChatNotification(getApplication(), chatJid)
         viewModelScope.launch {
             agentBridge.silentInboxRepository.markChatReadLocally(chatJid)
+            SilentInboxWidgetProvider.requestUpdate(getApplication())
         }
     }
 
@@ -589,6 +604,8 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
             result.fold(
                 onSuccess = {
                     silentReplyInput.value = ""
+                    SilentNotificationHelper.cancelChatNotification(getApplication(), chatJid)
+                    SilentInboxWidgetProvider.requestUpdate(getApplication())
                     _silentStatusMessage.value = "Balasan terkirim — status dibaca chat ini kembali normal (centang biru)."
                 },
                 onFailure = { err ->
@@ -601,6 +618,8 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
     fun deleteSilentChat(chatJid: String) {
         viewModelScope.launch {
             agentBridge.silentInboxRepository.deleteChat(chatJid)
+            SilentNotificationHelper.cancelChatNotification(getApplication(), chatJid)
+            SilentInboxWidgetProvider.requestUpdate(getApplication())
             if (selectedSilentChatJid.value == chatJid) {
                 selectedSilentChatJid.value = null
                 silentReplyInput.value = ""
@@ -612,6 +631,8 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
     fun clearAllSilentInbox() {
         viewModelScope.launch {
             agentBridge.silentInboxRepository.clearAll()
+            SilentNotificationHelper.cancelAllSilentNotifications(getApplication())
+            SilentInboxWidgetProvider.requestUpdate(getApplication())
             selectedSilentChatJid.value = null
             silentReplyInput.value = ""
             _silentStatusMessage.value = "Seluruh riwayat lokal Silent Inbox dibersihkan."

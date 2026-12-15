@@ -12,6 +12,7 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.example.MainActivity
+import com.example.agent.bridge.WhatsAppAgentBridge
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,7 +33,11 @@ class WaGatewayService : Service() {
         super.onCreate()
         _isRunning.value = true
         gatewayManager = WaGatewayManager.getInstance(this)
+        // Ensure WhatsAppAgentBridge listeners are registered even when the Activity is closed,
+        // so Silent Mode messages are captured into Room, trigger notifications, and update the widget.
+        WhatsAppAgentBridge.getInstance(this)
         createNotificationChannel()
+        SilentNotificationHelper.ensureChannel(this)
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "WaGateway::WakeLock").apply {
@@ -46,6 +51,7 @@ class WaGatewayService : Service() {
                 val notification = buildNotification("Status: $status")
                 val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                 notificationManager.notify(NOTIFICATION_ID, notification)
+                SilentInboxWidgetProvider.requestUpdate(this@WaGatewayService)
             }
         }
     }

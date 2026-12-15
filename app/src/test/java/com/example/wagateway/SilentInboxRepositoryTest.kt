@@ -26,8 +26,16 @@ class SilentInboxRepositoryTest {
         override fun getAllMessagesFlow(): Flow<List<SilentMessageEntity>> =
             rows.map { list -> list.sortedByDescending { it.timestamp } }
 
+        override suspend fun getRecentMessages(limit: Int): List<SilentMessageEntity> =
+            rows.value.sortedByDescending { it.timestamp }.take(limit)
+
         override fun getMessagesForChatFlow(chatJid: String): Flow<List<SilentMessageEntity>> =
             rows.map { list -> list.filter { it.chatJid == chatJid }.sortedBy { it.timestamp } }
+
+        override suspend fun getUnreadMessagesForChat(chatJid: String): List<SilentMessageEntity> =
+            rows.value
+                .filter { it.chatJid == chatJid && !it.isOutgoing && !it.isReadLocally }
+                .sortedBy { it.timestamp }
 
         override suspend fun getPendingReadReceipts(chatJid: String): List<SilentMessageEntity> =
             rows.value
@@ -37,6 +45,12 @@ class SilentInboxRepositoryTest {
         override suspend fun markChatReadLocally(chatJid: String) {
             rows.value = rows.value.map {
                 if (it.chatJid == chatJid) it.copy(isReadLocally = true) else it
+            }
+        }
+
+        override suspend fun markAllReadLocally() {
+            rows.value = rows.value.map {
+                if (!it.isReadLocally) it.copy(isReadLocally = true) else it
             }
         }
 
@@ -371,6 +385,58 @@ class SilentInboxRepositoryTest {
         // Raw non-ID international number formatting (+1...)
         assertEquals("+14155552671", SilentInboxLogic.formatInternationalPhone("14155552671@s.whatsapp.net"))
         assertEquals("", SilentInboxLogic.formatInternationalPhone("219847192837412@lid"))
+
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun widgetSnapshotAndMarkAllReadLocallyKeepBlueTicksWithheld() = runTest {
+        val dao = FakeSilentMessageDao()
+        val gateway = FakeSilentGatewayOps(
+            isGatewayConnected = true,
+            displayNames = mutableMapOf(
+                "628111111111@s.whatsapp.net" to "Andi",
+                "628222222222@s.whatsapp.net" to "Rina"
+            )
+        )
+        val tempDir = Files.createTempDirectory("silent_widget_test").toFile()
+        val repo = SilentInboxRepository(dao, gateway, tempDir)
+
+        val chat1 = "628111111111@s.whatsapp.net"
+        val chat2 = "628222222222@s.whatsapp.net"
+        repo.recordIncomingText(chat1, chat1, false, "Pesan pertama", "w1", 1_700_002_000L, readReceiptSent = false)
+        repo.recordIncomingText(chat1, chat1, false, "Pesan kedua", "w2", 1_700_002_100L, readReceiptSent = false)
+        repo.recordIncomingText(chat2, chat2, false, "Halo Rina di sini", "w3", 1_700_002_200L, readReceiptSent = false)
+
+        // Unread messages snapshot for Silent notification MessagingStyle
+        val unreadChat1 = repo.getUnreadMessagesForChat(chat1)
+        assertEquals(2, unreadChat1.size)
+        assertEquals(listOf("Pesan pertama", "Pesan kedua"), unreadChat1.map { it.content })
+
+        // Widget summary snapshot sorted newest-first
+        val summariesBefore = repo.getRecentSummaries()
+        assertEquals(2, summariesBefore.size)
+        assertEquals("Rina", summariesBefore[0].displayTitle)
+        assertEquals("Andi", summariesBefore[1].displayTitle)
+        assertEquals(2, summariesBefore[1].localUnreadCount)
+
+        // Tapping "Tandai Dibaca (Silent)" on the widget clears all local unread badges with ZERO blue ticks
+        repo.markAllReadLocally()
+        assertEquals(0, repo.totalLocalUnreadFlow.first())
+        assertEquals(0, gateway.markedRead.size)
+
+        val summariesAfter = repo.getRecentSummaries().associateBy { it.chatJid }
+        assertEquals(0, summariesAfter.getValue(chat1).localUnreadCount)
+        assertEquals(2, summariesAfter.getValue(chat1).pendingReceiptCount)
+        assertEquals(0, summariesAfter.getValue(chat2).localUnreadCount)
+        assertEquals(1, summariesAfter.getValue(chat2).pendingReceiptCount)
+
+        // Notification IDs are stable and non-overlapping with service (1001) / summary (2000)
+        val notifId1 = SilentNotificationHelper.notificationIdForChat(chat1)
+        val notifId2 = SilentNotificationHelper.notificationIdForChat(chat2)
+        assertTrue(notifId1 >= 2100)
+        assertTrue(notifId2 >= 2100)
+        assertEquals(notifId1, SilentNotificationHelper.notificationIdForChat(chat1))
 
         tempDir.deleteRecursively()
     }

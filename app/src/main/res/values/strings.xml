@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">WA Gateway</string>
+    <string name="widget_silent_inbox_name">Silent Inbox WhatsApp</string>
+    <string name="widget_silent_inbox_description">Baca pesan masuk WhatsApp langsung dari layar utama tanpa centang biru dan atur Silent Mode dengan satu ketuk.</string>
 </resources>

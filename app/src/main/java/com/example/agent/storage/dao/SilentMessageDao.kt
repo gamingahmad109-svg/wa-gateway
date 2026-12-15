@@ -15,8 +15,18 @@ interface SilentMessageDao {
     @Query("SELECT * FROM silent_messages ORDER BY timestamp DESC")
     fun getAllMessagesFlow(): Flow<List<SilentMessageEntity>>
 
+    @Query("SELECT * FROM silent_messages ORDER BY timestamp DESC LIMIT :limit")
+    suspend fun getRecentMessages(limit: Int = 200): List<SilentMessageEntity>
+
     @Query("SELECT * FROM silent_messages WHERE chatJid = :chatJid ORDER BY timestamp ASC")
     fun getMessagesForChatFlow(chatJid: String): Flow<List<SilentMessageEntity>>
+
+    @Query(
+        "SELECT * FROM silent_messages " +
+            "WHERE chatJid = :chatJid AND isOutgoing = 0 AND isReadLocally = 0 " +
+            "ORDER BY timestamp ASC"
+    )
+    suspend fun getUnreadMessagesForChat(chatJid: String): List<SilentMessageEntity>
 
     @Query(
         "SELECT * FROM silent_messages " +
@@ -27,6 +37,9 @@ interface SilentMessageDao {
 
     @Query("UPDATE silent_messages SET isReadLocally = 1 WHERE chatJid = :chatJid AND isReadLocally = 0")
     suspend fun markChatReadLocally(chatJid: String)
+
+    @Query("UPDATE silent_messages SET isReadLocally = 1 WHERE isReadLocally = 0")
+    suspend fun markAllReadLocally()
 
     @Query("UPDATE silent_messages SET readReceiptSent = 1 WHERE chatJid = :chatJid AND isOutgoing = 0 AND readReceiptSent = 0")
     suspend fun markReadReceiptsSent(chatJid: String)

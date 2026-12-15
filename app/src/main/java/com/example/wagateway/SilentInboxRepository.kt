@@ -495,6 +495,25 @@ class SilentInboxRepository(
     }
 
     /**
+     * Marks all Silent Inbox conversations as read locally without sending any WhatsApp blue tick.
+     */
+    suspend fun markAllReadLocally() {
+        dao.markAllReadLocally()
+    }
+
+    /** One-shot snapshot of recent conversation summaries for the home screen widget. */
+    suspend fun getRecentSummaries(limitMessages: Int = 200): List<SilentConversationSummary> {
+        val recent = dao.getRecentMessages(limitMessages)
+        return SilentInboxLogic.buildSummaries(recent)
+    }
+
+    /** One-shot snapshot of locally unread incoming messages for a chat (used by Silent notifications). */
+    suspend fun getUnreadMessagesForChat(chatJid: String): List<SilentMessageEntity> {
+        if (chatJid.isBlank()) return emptyList()
+        return dao.getUnreadMessagesForChat(chatJid)
+    }
+
+    /**
      * Downloads and decrypts a media attachment to app-internal storage on demand
      * without sending any WhatsApp read receipt.
      */
