@@ -226,6 +226,71 @@ class Priority2MemoryTest {
         assertTrue(summaryMessage!!.content.startsWith(CompactManager.SUMMARY_PREFIX))
         // Old raw turns are gone; the recent ones are kept.
         assertEquals(5, remaining.size)
+        // Summary must sit chronologically BEFORE the kept turns (first item in history).
+        assertEquals(AgentRole.SYSTEM, remaining.first().role)
+        assertTrue(remaining.first().timestamp < remaining[1].timestamp)
+        // Session messageCount stays synced to the real remaining count.
+        val refreshedSession = sessionRepo.getAllSessions().first { it.sessionId == session.sessionId }
+        assertEquals(5, refreshedSession.messageCount)
+    }
+
+    @Test
+    fun priority2_recallExcludesCandidateAndActiveLearnings() = runBlocking {
+        val dao = FakeMemoryItemDao()
+        val memory = MemoryRepository(dao)
+
+        val candidate = memory.recordLearning(
+            lesson = "Selalu periksa tagihan listrik setiap tanggal lima.",
+            conversationId = "chat-1"
+        )
+        val activeLearning = memory.recordLearning(
+            lesson = "Gunakan format tabel saat merangkum tagihan listrik.",
+            conversationId = "chat-1"
+        )
+        memory.promoteLearning(activeLearning.id)
+        val fact = memory.remember(
+            content = "Tagihan listrik rumah rata-rata 400 ribu per bulan.",
+            type = MemoryItemEntity.TYPE_KNOWLEDGE
+        )
+
+        val recalled = memory.recall("berapa tagihan listrik rumah?", limit = 5)
+        assertEquals(listOf(fact.id), recalled.map { it.id })
+        assertTrue(recalled.none { it.id == candidate.id })
+        assertTrue(recalled.none { it.id == activeLearning.id })
+    }
+
+    @Test
+    fun priority2_manualForceCompactWorksOnShortSessions() = runBlocking {
+        val sessionRepo = InMemoryAgentSessionRepository()
+        val memory = MemoryRepository(FakeMemoryItemDao())
+        val compactManager = CompactManager(sessionRepo, memory)
+
+        val session = sessionRepo.getOrCreateSession("628333")
+        repeat(5) { index ->
+            sessionRepo.saveMessage(
+                AgentMessage(
+                    sessionId = session.sessionId,
+                    role = if (index % 2 == 0) AgentRole.USER else AgentRole.ASSISTANT,
+                    content = "Diskusi proyek singkat bagian $index",
+                    timestamp = 1_700_000_000_000L + index * 1_000L
+                )
+            )
+        }
+
+        val result = compactManager.compactIfNeeded(
+            sessionId = session.sessionId,
+            conversationId = "628333",
+            maxMessages = 30,
+            keepRecent = 8,
+            force = true,
+            provider = null
+        )
+
+        assertTrue(result.compacted)
+        assertEquals(3, result.summarizedTurns)
+        assertEquals(1, memory.getByType(MemoryItemEntity.TYPE_EPISODIC).size)
+        val remaining = sessionRepo.getMessages(session.sessionId, 100)
+        assertEquals(AgentRole.SYSTEM, remaining.first().role)
     }
 
     @Test

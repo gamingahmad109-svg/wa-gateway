@@ -1126,7 +1126,8 @@ class WhatsAppAgentBridge private constructor(
                         scope.launch { gatewayManager.editText(conversationId, ackId, formattedProgress) }
                     }
                 },
-                systemPromptOverride = effectivePrompt
+                systemPromptOverride = effectivePrompt,
+                historyLimit = _maxContextMessages.value
             )
             if (result.isFailure && !ackId.isNullOrBlank()) {
                 // Do not leave the placeholder hanging when the agent could not answer.
@@ -1614,12 +1615,65 @@ class WhatsAppAgentBridge private constructor(
 
     fun deleteScheduledTask(id: String) = scope.launch { scheduler.delete(id) }
 
+    /**
+     * Manual compaction triggered from the Memory screen (UI counterpart of `/compact`).
+     * Summarizes older turns of [sessionId] into an Episodic Memory entry.
+     */
+    suspend fun compactSessionNow(sessionId: String): CompactManager.CompactResult {
+        updateModelRouter()
+        val session = sessionRepository.getAllSessions().find { it.sessionId == sessionId }
+            ?: return CompactManager.CompactResult(compacted = false, summarizedTurns = 0, summary = null)
+        val (provider, modelId) = resolveProviderPair()
+        val result = compactManager.compactIfNeeded(
+            sessionId = session.sessionId,
+            conversationId = session.conversationId,
+            maxMessages = _maxContextMessages.value,
+            force = true,
+            provider = provider,
+            modelId = modelId
+        )
+        if (result.compacted) {
+            agentLoop.log("MANUAL_COMPACT", "session=${session.sessionId} summarized=${result.summarizedTurns}")
+        }
+        return result
+    }
+
     // ==================================================================================
     // Direct chat (app UI)
     // ==================================================================================
 
     suspend fun directChat(conversationId: String, prompt: String): Result<String> {
         updateModelRouter()
+        val session = sessionRepository.getOrCreateSession(conversationId)
+
+        // Support chat commands (/compact, /remember, /status, /help, ...) directly from the app UI.
+        val commandResult = chatCommandHandler().handle(
+            text = prompt,
+            conversationId = conversationId,
+            contactId = "user",
+            sessionId = session.sessionId
+        )
+        if (commandResult is ChatCommandHandler.Result.Handled) {
+            val now = System.currentTimeMillis()
+            sessionRepository.saveMessage(
+                com.example.agent.model.AgentMessage(
+                    sessionId = session.sessionId,
+                    role = com.example.agent.model.AgentRole.USER,
+                    content = prompt,
+                    timestamp = now
+                )
+            )
+            sessionRepository.saveMessage(
+                com.example.agent.model.AgentMessage(
+                    sessionId = session.sessionId,
+                    role = com.example.agent.model.AgentRole.ASSISTANT,
+                    content = commandResult.reply,
+                    timestamp = now + 1L
+                )
+            )
+            return Result.success(commandResult.reply)
+        }
+
         val wasEnabled = agentLoop.agent.enabled
         if (!wasEnabled) agentLoop.agent = agentLoop.agent.copy(enabled = true)
 
@@ -1634,9 +1688,35 @@ class WhatsAppAgentBridge private constructor(
                 channel = "internal_chat",
                 metadata = mapOf("source" to "chat_ui")
             )
-            withContext(ToolConversation(conversationId)) {
-                agentLoop.processInput(input, systemPromptOverride = effectivePrompt)
-            }.map { it.content }
+            val loopResult = withContext(ToolConversation(conversationId)) {
+                agentLoop.processInput(
+                    input = input,
+                    systemPromptOverride = effectivePrompt,
+                    historyLimit = _maxContextMessages.value
+                )
+            }
+
+            // Priority 2 — auto compact in-app chats too so episodic memory grows naturally.
+            if (_autoCompactEnabled.value && loopResult.isSuccess) {
+                try {
+                    val refreshedSession = sessionRepository.getOrCreateSession(conversationId)
+                    if (refreshedSession.messageCount > _maxContextMessages.value) {
+                        val (provider, modelId) = resolveProviderPair()
+                        compactManager.compactIfNeeded(
+                            sessionId = refreshedSession.sessionId,
+                            conversationId = conversationId,
+                            maxMessages = _maxContextMessages.value,
+                            provider = provider,
+                            modelId = modelId
+                        )
+                        agentLoop.log("AUTO_COMPACT", "conversation=$conversationId compacted (directChat)")
+                    }
+                } catch (_: Exception) {
+                    // Compaction must never break the chat reply.
+                }
+            }
+
+            loopResult.map { it.content }
         } finally {
             if (!wasEnabled) agentLoop.agent = agentLoop.agent.copy(enabled = false)
         }

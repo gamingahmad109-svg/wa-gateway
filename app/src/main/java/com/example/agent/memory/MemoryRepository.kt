@@ -79,9 +79,12 @@ class MemoryRepository(private val dao: MemoryItemDao) {
 
     suspend fun markObsolete(id: String) = rejectLearning(id)
 
-    /** RAG recall: top matching active memories for [query]. Marks them as used. */
+    /** RAG recall: top matching active knowledge/episodic memories for [query]. Marks them as used. */
     suspend fun recall(query: String, limit: Int = 5): List<MemoryItemEntity> {
-        val items = dao.getRecent(200)
+        val items = dao.getRecent(200).filter {
+            it.status == MemoryItemEntity.STATUS_ACTIVE &&
+                it.type != MemoryItemEntity.TYPE_LEARNING
+        }
         val ranked = MemoryRetriever.rank(items, query, limit)
         if (ranked.isNotEmpty()) {
             dao.markUsed(ranked.map { it.first.id }, System.currentTimeMillis())

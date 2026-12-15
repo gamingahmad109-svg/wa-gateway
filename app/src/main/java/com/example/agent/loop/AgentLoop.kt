@@ -209,7 +209,8 @@ class AgentLoop(
          * subagent/council turns so each persona keeps its own prompt). Scoped to the
          * call so concurrent conversations never leak prompts into each other.
          */
-        systemPromptOverride: String? = null
+        systemPromptOverride: String? = null,
+        historyLimit: Int = 20
     ): Result<AgentResponse> {
         if (!agent.enabled) {
             log("MESSAGE_RECEIVED", "Ignored message for conv='${input.conversationId}' because agent is disabled.")
@@ -261,7 +262,10 @@ class AgentLoop(
                 log("MESSAGE_PERSISTED", "User message saved id=${userMsg.id}, role=USER")
 
                 // 3. Build Context (System prompt + persistent session history)
-                val initialHistory = sessionRepository.getMessages(session.sessionId, limit = 20)
+                val initialHistory = sessionRepository.getMessages(
+                    session.sessionId,
+                    limit = historyLimit.coerceIn(4, 200)
+                )
                 var activeHistory = initialHistory.toMutableList()
 
                 // 4. Resolve Target Models from ModelRouter / Fallback Chain

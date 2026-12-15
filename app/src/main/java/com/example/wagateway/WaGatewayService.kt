@@ -16,6 +16,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -27,6 +30,7 @@ class WaGatewayService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        _isRunning.value = true
         gatewayManager = WaGatewayManager.getInstance(this)
         createNotificationChannel()
 
@@ -61,6 +65,7 @@ class WaGatewayService : Service() {
     }
 
     override fun onDestroy() {
+        _isRunning.value = false
         super.onDestroy()
         serviceScope.cancel()
         try {
@@ -116,6 +121,9 @@ class WaGatewayService : Service() {
         const val NOTIFICATION_ID = 1001
         const val ACTION_START = "com.example.wagateway.START"
         const val ACTION_STOP = "com.example.wagateway.STOP"
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
         fun start(context: Context) {
             val intent = Intent(context, WaGatewayService::class.java).apply {

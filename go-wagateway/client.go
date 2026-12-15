@@ -85,11 +85,11 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 		msgID := string(evt.Info.ID)
 		ts := evt.Info.Timestamp.Unix()
 
-		// Media support: image/audio/video/document are marshalled and handed to Kotlin
-		// as raw protobuf bytes; DownloadMedia(nil-bytes-not-required) unmarshals them
-		// again for the actual download. This keeps the boundary to simple types.
+		// Media support: wrap inside waE2E.Message before marshalling so DownloadMedia
+		// (which unmarshals waE2E.Message) can always decrypt and fetch the media bytes.
 		if evt.Message != nil && evt.Message.GetImageMessage() != nil {
-			if payload, err := proto.Marshal(evt.Message.GetImageMessage()); err == nil {
+			wrapper := &waE2E.Message{ImageMessage: evt.Message.GetImageMessage()}
+			if payload, err := proto.Marshal(wrapper); err == nil {
 				c.listener.OnMedia(sender, chat, evt.Info.IsGroup, "image",
 					evt.Message.GetImageMessage().GetMimetype(),
 					evt.Message.GetImageMessage().GetCaption(),
@@ -99,7 +99,8 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 			return
 		}
 		if evt.Message != nil && evt.Message.GetAudioMessage() != nil {
-			if payload, err := proto.Marshal(evt.Message.GetAudioMessage()); err == nil {
+			wrapper := &waE2E.Message{AudioMessage: evt.Message.GetAudioMessage()}
+			if payload, err := proto.Marshal(wrapper); err == nil {
 				c.listener.OnMedia(sender, chat, evt.Info.IsGroup, "audio",
 					evt.Message.GetAudioMessage().GetMimetype(),
 					"",
@@ -109,7 +110,8 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 			return
 		}
 		if evt.Message != nil && evt.Message.GetVideoMessage() != nil {
-			if payload, err := proto.Marshal(evt.Message.GetVideoMessage()); err == nil {
+			wrapper := &waE2E.Message{VideoMessage: evt.Message.GetVideoMessage()}
+			if payload, err := proto.Marshal(wrapper); err == nil {
 				c.listener.OnMedia(sender, chat, evt.Info.IsGroup, "video",
 					evt.Message.GetVideoMessage().GetMimetype(),
 					evt.Message.GetVideoMessage().GetCaption(),
@@ -119,7 +121,8 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 			return
 		}
 		if evt.Message != nil && evt.Message.GetDocumentMessage() != nil {
-			if payload, err := proto.Marshal(evt.Message.GetDocumentMessage()); err == nil {
+			wrapper := &waE2E.Message{DocumentMessage: evt.Message.GetDocumentMessage()}
+			if payload, err := proto.Marshal(wrapper); err == nil {
 				c.listener.OnMedia(sender, chat, evt.Info.IsGroup, "document",
 					evt.Message.GetDocumentMessage().GetMimetype(),
 					evt.Message.GetDocumentMessage().GetCaption(),

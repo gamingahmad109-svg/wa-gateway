@@ -64,8 +64,10 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
     private val _sendFeedback = MutableStateFlow<String?>(null)
     val sendFeedback: StateFlow<String?> = _sendFeedback.asStateFlow()
 
-    private val _isServiceRunning = MutableStateFlow(false)
-    val isServiceRunning: StateFlow<Boolean> = _isServiceRunning.asStateFlow()
+    val isServiceRunning: StateFlow<Boolean> = WaGatewayService.isRunning
+
+    private val _compactingSessionId = MutableStateFlow<String?>(null)
+    val compactingSessionId: StateFlow<String?> = _compactingSessionId.asStateFlow()
 
     // Agent Core States
     val isAgentAutoReply: StateFlow<Boolean> = agentBridge.isAutoReplyEnabled
@@ -496,9 +498,8 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun toggleService() {
-        val newState = !_isServiceRunning.value
-        _isServiceRunning.value = newState
-        if (newState) {
+        val shouldStart = !isServiceRunning.value
+        if (shouldStart) {
             WaGatewayService.start(getApplication())
         } else {
             WaGatewayService.stop(getApplication())
@@ -659,6 +660,25 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
                 selectedSessionId.value = null
             }
             _sendFeedback.value = "Sesi percakapan berhasil dihapus!"
+        }
+    }
+
+    fun compactSession(sessionId: String) {
+        if (_compactingSessionId.value != null) return
+        viewModelScope.launch {
+            _compactingSessionId.value = sessionId
+            try {
+                val res = agentBridge.compactSessionNow(sessionId)
+                _sendFeedback.value = if (res.compacted) {
+                    "Berhasil meringkas ${res.summarizedTurns} pesan ke Memori Episodik."
+                } else {
+                    "Riwayat sesi masih terlalu singkat untuk diringkas (minimal 3 pesan)."
+                }
+            } catch (e: Exception) {
+                _sendFeedback.value = "Gagal meringkas sesi: ${e.message}"
+            } finally {
+                _compactingSessionId.value = null
+            }
         }
     }
 

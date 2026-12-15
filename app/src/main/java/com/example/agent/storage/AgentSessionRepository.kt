@@ -47,7 +47,7 @@ class InMemoryAgentSessionRepository : AgentSessionRepository {
     override suspend fun getMessages(sessionId: String, limit: Int): List<AgentMessage> {
         val list = messagesBySession[sessionId] ?: return emptyList()
         synchronized(list) {
-            return list.takeLast(limit).toList()
+            return list.sortedBy { it.timestamp }.takeLast(limit)
         }
     }
 
@@ -55,20 +55,25 @@ class InMemoryAgentSessionRepository : AgentSessionRepository {
         val list = messagesBySession.computeIfAbsent(message.sessionId) {
             mutableListOf()
         }
-        synchronized(list) {
+        val newSize = synchronized(list) {
             list.add(message)
             if (list.size > 100) {
                 list.removeAt(0)
             }
+            list.size
         }
-        // Update session stats
+        // Update session stats (keep preview/updatedAt intact for internal SYSTEM summary inserts)
         sessionsByConversation.values.find { it.sessionId == message.sessionId }?.let { session ->
-            val preview = if (message.content.length > 60) message.content.take(57) + "..." else message.content
-            val updated = session.copy(
-                updatedAt = System.currentTimeMillis(),
-                lastMessagePreview = preview,
-                messageCount = session.messageCount + 1
-            )
+            val updated = if (message.role == com.example.agent.model.AgentRole.SYSTEM) {
+                session.copy(messageCount = newSize)
+            } else {
+                val preview = if (message.content.length > 60) message.content.take(57) + "..." else message.content
+                session.copy(
+                    updatedAt = System.currentTimeMillis(),
+                    lastMessagePreview = preview,
+                    messageCount = newSize
+                )
+            }
             sessionsByConversation[session.conversationId] = updated
         }
         updateFlow()
@@ -110,8 +115,13 @@ class InMemoryAgentSessionRepository : AgentSessionRepository {
 
     override suspend fun deleteMessagesUpTo(sessionId: String, upTo: Long) {
         val list = messagesBySession[sessionId] ?: return
-        synchronized(list) {
+        val remaining = synchronized(list) {
             list.removeAll { it.timestamp <= upTo }
+            list.size
         }
+        sessionsByConversation.values.find { it.sessionId == sessionId }?.let { session ->
+            sessionsByConversation[session.conversationId] = session.copy(messageCount = remaining)
+        }
+        updateFlow()
     }
 }

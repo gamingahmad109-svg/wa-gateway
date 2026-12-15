@@ -32,6 +32,9 @@ interface AgentSessionDao {
     @Query("UPDATE agent_sessions SET updatedAt = :updatedAt, lastMessagePreview = :preview, messageCount = messageCount + 1 WHERE sessionId = :sessionId")
     suspend fun recordNewMessage(sessionId: String, preview: String, updatedAt: Long)
 
+    @Query("UPDATE agent_sessions SET messageCount = :count WHERE sessionId = :sessionId")
+    suspend fun updateMessageCount(sessionId: String, count: Int)
+
     @Query("DELETE FROM agent_sessions WHERE sessionId = :sessionId")
     suspend fun deleteSessionById(sessionId: String)
 

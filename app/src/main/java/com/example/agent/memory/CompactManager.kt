@@ -49,8 +49,16 @@ class CompactManager(
             return CompactResult(compacted = false, summarizedTurns = 0, summary = null)
         }
 
-        val cutPoint = (history.size - keepRecent).coerceAtLeast(0)
-        if (cutPoint < 4) return CompactResult(compacted = false, summarizedTurns = 0, summary = null)
+        val effectiveKeep = if (force) {
+            keepRecent.coerceAtMost((history.size / 2).coerceAtLeast(1))
+        } else {
+            keepRecent
+        }
+        val cutPoint = (history.size - effectiveKeep).coerceAtLeast(0)
+        val minTurnsToCompact = if (force) 2 else 4
+        if (cutPoint < minTurnsToCompact) {
+            return CompactResult(compacted = false, summarizedTurns = 0, summary = null)
+        }
         val toSummarize = history.subList(0, cutPoint)
 
         val summaryText = if (provider != null) {
@@ -66,8 +74,8 @@ class CompactManager(
             source = MemoryItemEntity.SOURCE_AUTO_COMPACT
         )
 
-        // Attach the summary to the session so future context building sees it even
-        // after the raw turns are gone.
+        // Attach the summary to the session chronologically BEFORE the kept recent messages
+        // so future context builds always read [summary -> recent turns] in order.
         val existingSummary = history.firstOrNull {
             it.role == AgentRole.SYSTEM && it.content.startsWith(SUMMARY_PREFIX)
         }
@@ -76,17 +84,27 @@ class CompactManager(
         } else {
             summaryText
         }
+
+        val lastSummarizedTimestamp = toSummarize.last().timestamp
+        val firstKeptTimestamp = history.getOrNull(cutPoint)?.timestamp
+        val summaryTimestamp = if (firstKeptTimestamp != null && firstKeptTimestamp > lastSummarizedTimestamp) {
+            firstKeptTimestamp - 1L
+        } else {
+            lastSummarizedTimestamp
+        }
+
+        // Drop the summarized raw turns (and any previous summary message) FIRST so the
+        // new summary message at summaryTimestamp is never pruned by deleteMessagesUpTo.
+        sessionRepository.deleteMessagesUpTo(sessionId, lastSummarizedTimestamp)
+
         sessionRepository.saveMessage(
             AgentMessage(
                 sessionId = sessionId,
                 role = AgentRole.SYSTEM,
                 content = SUMMARY_PREFIX + mergedSummary,
-                timestamp = System.currentTimeMillis()
+                timestamp = summaryTimestamp
             )
         )
-
-        // Drop the summarized raw turns (and any previous summary message) from history.
-        sessionRepository.deleteMessagesUpTo(sessionId, toSummarize.last().timestamp)
 
         return CompactResult(compacted = true, summarizedTurns = cutPoint, summary = summaryText)
     }

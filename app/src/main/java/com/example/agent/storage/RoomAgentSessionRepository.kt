@@ -46,6 +46,14 @@ class RoomAgentSessionRepository(
     override suspend fun saveMessage(message: AgentMessage) = withContext(Dispatchers.IO) {
         messageDao.insertMessage(AgentMessageEntity.fromDomain(message))
 
+        if (message.role == com.example.agent.model.AgentRole.SYSTEM) {
+            sessionDao.updateMessageCount(
+                sessionId = message.sessionId,
+                count = messageDao.getMessageCount(message.sessionId)
+            )
+            return@withContext
+        }
+
         val preview = if (message.content.length > 60) {
             message.content.take(57) + "..."
         } else {
@@ -61,6 +69,10 @@ class RoomAgentSessionRepository(
         // Bounded history pruning (keep last 100 messages to prevent unbounded token growth)
         try {
             messageDao.pruneOldMessages(message.sessionId, keepCount = 100)
+            sessionDao.updateMessageCount(
+                sessionId = message.sessionId,
+                count = messageDao.getMessageCount(message.sessionId)
+            )
         } catch (_: Exception) {
             // Non-critical optimization
         }
@@ -103,6 +115,8 @@ class RoomAgentSessionRepository(
 
     override suspend fun deleteMessagesUpTo(sessionId: String, upTo: Long): Unit = withContext(Dispatchers.IO) {
         messageDao.deleteMessagesUpTo(sessionId, upTo)
+        val remaining = messageDao.getMessageCount(sessionId)
+        sessionDao.updateMessageCount(sessionId, remaining)
         Unit
     }
 
