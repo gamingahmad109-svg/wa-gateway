@@ -22,6 +22,12 @@ interface AgentSessionRepository {
      * (messages the CompactManager already folded into a summary).
      */
     suspend fun deleteMessagesUpTo(sessionId: String, upTo: Long)
+
+    suspend fun setSessionPinned(sessionId: String, pinned: Boolean) {}
+
+    suspend fun deleteSessions(sessionIds: List<String>) {
+        sessionIds.forEach { deleteSession(it) }
+    }
 }
 
 class InMemoryAgentSessionRepository : AgentSessionRepository {
@@ -30,7 +36,12 @@ class InMemoryAgentSessionRepository : AgentSessionRepository {
     private val _sessionsFlow = MutableStateFlow<List<AgentSession>>(emptyList())
 
     private fun updateFlow() {
-        _sessionsFlow.value = sessionsByConversation.values.sortedByDescending { it.updatedAt }
+        _sessionsFlow.value = sessionsByConversation.values
+            .sortedWith(
+                compareByDescending<AgentSession> { it.isPinned }
+                    .thenByDescending { it.pinnedAt }
+                    .thenByDescending { it.updatedAt }
+            )
     }
 
     override suspend fun getOrCreateSession(conversationId: String, agentId: String): AgentSession {
@@ -101,7 +112,20 @@ class InMemoryAgentSessionRepository : AgentSessionRepository {
     }
 
     override suspend fun getAllSessions(): List<AgentSession> {
-        return sessionsByConversation.values.sortedByDescending { it.updatedAt }
+        return sessionsByConversation.values.sortedWith(
+            compareByDescending<AgentSession> { it.isPinned }
+                .thenByDescending { it.pinnedAt }
+                .thenByDescending { it.updatedAt }
+        )
+    }
+
+    override suspend fun setSessionPinned(sessionId: String, pinned: Boolean) {
+        val target = sessionsByConversation.values.find { it.sessionId == sessionId } ?: return
+        sessionsByConversation[target.conversationId] = target.copy(
+            isPinned = pinned,
+            pinnedAt = if (pinned) System.currentTimeMillis() else 0L
+        )
+        updateFlow()
     }
 
     override fun getAllSessionsFlow(): Flow<List<AgentSession>> {

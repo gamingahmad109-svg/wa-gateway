@@ -75,12 +75,15 @@ import com.example.agent.browser.WebViewBrowserEngine
 import com.example.agent.model.ApprovalAwareTool
 import com.example.agent.terminal.TerminalManager
 import com.example.agent.workspace.Workspace
+import com.example.wagateway.AndroidSilentMediaStore
 import com.example.wagateway.OutgoingMessageSender
+import com.example.wagateway.SilentInboxLogic
 import com.example.wagateway.SilentInboxRepository
 import com.example.wagateway.SilentInboxWidgetProvider
 import com.example.wagateway.SilentNotificationHelper
 import com.example.wagateway.WaGatewayManager
 import com.example.wagateway.WaMediaMessage
+import com.example.agent.storage.entity.SilentMessageEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -337,11 +340,16 @@ class WhatsAppAgentBridge private constructor(
     private val _isSilentModeEnabled = MutableStateFlow(gatewayManager.isSilentMode.value)
     val isSilentModeEnabled: StateFlow<Boolean> = _isSilentModeEnabled.asStateFlow()
 
+    val silentMediaStore: AndroidSilentMediaStore = AndroidSilentMediaStore(context)
+
     /** Persistent local inbox capturing all incoming WhatsApp messages (private + group, text + media). */
     val silentInboxRepository: SilentInboxRepository = SilentInboxRepository(
         dao = AgentDatabase.getInstance(context).silentMessageDao(),
         gatewayOps = gatewayManager,
-        mediaDir = File(context.filesDir, "silent_media")
+        mediaDir = File(context.filesDir, "silent_media"),
+        metaDao = AgentDatabase.getInstance(context).silentChatMetaDao(),
+        mediaStore = silentMediaStore,
+        pendingPayloadDir = File(context.filesDir, "silent_pending_payloads")
     )
 
     /** Periodic self-reflection (runs as a scheduled task so it survives restarts). */
@@ -412,6 +420,8 @@ class WhatsAppAgentBridge private constructor(
                     applyBrowserTools(toolRegistry, saved.browserEnabled)
                     updateModelRouter()
                 }
+                // Remove any legacy WhatsApp Status (@broadcast) or Channel (@newsletter) rows
+                silentInboxRepository.cleanupSystemNoiseChats()
                 // Approvals that expired while the app was closed.
                 approvalCoordinator.expireStale()
                 // Destructive tools are advertised only while approval routing is on.
@@ -887,6 +897,9 @@ class WhatsAppAgentBridge private constructor(
         messageId: String,
         timestamp: Long
     ) {
+        if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(sender)) {
+            return
+        }
         // Always capture incoming text messages (private & group) into the local Silent Inbox
         // so the user can read them without opening official WhatsApp.
         if (text.isNotBlank() && (chat.isNotBlank() || sender.isNotBlank())) {
@@ -1291,6 +1304,9 @@ class WhatsAppAgentBridge private constructor(
     // ==================================================================================
 
     private fun handleIncomingMedia(media: WaMediaMessage) {
+        if (SilentInboxLogic.isIgnoredSystemJid(media.chat) || SilentInboxLogic.isIgnoredSystemJid(media.sender)) {
+            return
+        }
         // Always capture incoming media metadata (private & group) into the local Silent Inbox
         // without triggering markRead when Silent Mode is ON.
         val isSilent = gatewayManager.isSilentMode.value
@@ -1306,6 +1322,15 @@ class WhatsAppAgentBridge private constructor(
                     SilentNotificationHelper.notifyIncomingSilentMessage(context, saved, unreadInChat)
                 }
                 SilentInboxWidgetProvider.requestUpdate(context)
+
+                // Fast silent pre-fetch for small media (photos & voice notes/audio) so they
+                // open & play immediately in the app without sending blue ticks.
+                if (silentMediaStore.config.value.autoDownloadSmallMedia &&
+                    (saved.mediaType == SilentMessageEntity.MEDIA_TYPE_IMAGE ||
+                        saved.mediaType == SilentMessageEntity.MEDIA_TYPE_AUDIO)
+                ) {
+                    silentInboxRepository.downloadMediaLocally(saved)
+                }
             } catch (_: Exception) {
                 // Best-effort local capture
             }

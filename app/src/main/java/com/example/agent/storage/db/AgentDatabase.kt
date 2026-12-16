@@ -15,6 +15,7 @@ import com.example.agent.storage.dao.ContactRuleDao
 import com.example.agent.storage.dao.McpServerDao
 import com.example.agent.storage.dao.MemoryItemDao
 import com.example.agent.storage.dao.ScheduledTaskDao
+import com.example.agent.storage.dao.SilentChatMetaDao
 import com.example.agent.storage.dao.SilentMessageDao
 import com.example.agent.storage.entity.AgentConfigEntity
 import com.example.agent.storage.entity.AgentMessageEntity
@@ -25,6 +26,7 @@ import com.example.agent.storage.entity.ContactRuleEntity
 import com.example.agent.storage.entity.McpServerEntity
 import com.example.agent.storage.entity.MemoryItemEntity
 import com.example.agent.storage.entity.ScheduledTaskEntity
+import com.example.agent.storage.entity.SilentChatMetaEntity
 import com.example.agent.storage.entity.SilentMessageEntity
 
 @Database(
@@ -38,9 +40,10 @@ import com.example.agent.storage.entity.SilentMessageEntity
         ScheduledTaskEntity::class,
         AgentTaskEntity::class,
         McpServerEntity::class,
-        SilentMessageEntity::class
+        SilentMessageEntity::class,
+        SilentChatMetaEntity::class
     ],
-    version = 8,
+    version = 9,
     exportSchema = false
 )
 abstract class AgentDatabase : RoomDatabase() {
@@ -55,6 +58,7 @@ abstract class AgentDatabase : RoomDatabase() {
     abstract fun agentTaskDao(): AgentTaskDao
     abstract fun mcpServerDao(): McpServerDao
     abstract fun silentMessageDao(): SilentMessageDao
+    abstract fun silentChatMetaDao(): SilentChatMetaDao
 
     companion object {
         @Volatile
@@ -218,6 +222,27 @@ abstract class AgentDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v8 -> v9: silent_chat_meta table for initiated chats & pinning, session pinning
+         * columns on agent_sessions, and cleanup of WhatsApp status/channel system JIDs.
+         */
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `silent_chat_meta` (`chatJid` TEXT NOT NULL, " +
+                        "`customTitle` TEXT NOT NULL, `chatPhone` TEXT NOT NULL, `chatBio` TEXT NOT NULL, " +
+                        "`isGroup` INTEGER NOT NULL, `isPinned` INTEGER NOT NULL, `pinnedAt` INTEGER NOT NULL, " +
+                        "`createdAt` INTEGER NOT NULL, PRIMARY KEY(`chatJid`))"
+                )
+                db.execSQL("ALTER TABLE `agent_sessions` ADD COLUMN `isPinned` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `agent_sessions` ADD COLUMN `pinnedAt` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "DELETE FROM `silent_messages` WHERE LOWER(`chatJid`) LIKE '%@broadcast' " +
+                        "OR LOWER(`chatJid`) LIKE '%@newsletter'"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AgentDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -232,7 +257,8 @@ abstract class AgentDatabase : RoomDatabase() {
                     MIGRATION_4_5,
                     MIGRATION_5_6,
                     MIGRATION_6_7,
-                    MIGRATION_7_8
+                    MIGRATION_7_8,
+                    MIGRATION_8_9
                 )
                 .build()
                 .also { INSTANCE = it }

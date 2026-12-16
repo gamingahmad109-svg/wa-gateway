@@ -21,6 +21,8 @@ data class AgentSessionEntity(
     val title: String? = null,
     val lastMessagePreview: String? = null,
     val messageCount: Int = 0,
+    val isPinned: Boolean = false,
+    val pinnedAt: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 ) {
@@ -33,6 +35,8 @@ data class AgentSessionEntity(
             title = title,
             lastMessagePreview = lastMessagePreview,
             messageCount = messageCount,
+            isPinned = isPinned,
+            pinnedAt = pinnedAt,
             createdAt = createdAt,
             updatedAt = updatedAt
         )
@@ -48,6 +52,8 @@ data class AgentSessionEntity(
                 title = domain.title,
                 lastMessagePreview = domain.lastMessagePreview,
                 messageCount = domain.messageCount,
+                isPinned = domain.isPinned,
+                pinnedAt = domain.pinnedAt,
                 createdAt = domain.createdAt,
                 updatedAt = domain.updatedAt
             )

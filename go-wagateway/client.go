@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 
 	"go.mau.fi/whatsmeow"
@@ -16,8 +19,41 @@ import (
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
-	"time"
 )
+
+func newMediaHTTPClient() *http.Client {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		MaxConnsPerHost:       16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 25 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ReadBufferSize:        64 * 1024,
+		WriteBufferSize:       64 * 1024,
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   3 * time.Minute,
+	}
+}
+
+func isIgnoredSystemChat(chatJID, senderJID types.JID) bool {
+	if chatJID.Server == types.BroadcastServer || chatJID.Server == types.NewsletterServer {
+		return true
+	}
+	if senderJID.Server == types.BroadcastServer || senderJID.Server == types.NewsletterServer {
+		return true
+	}
+	return false
+}
 
 // Client wraps whatsmeow.Client with a simplified, gomobile-safe API.
 type Client struct {
@@ -49,6 +85,7 @@ func NewClient(dbPath string, listener WaEventListener) (*Client, error) {
 	}
 
 	cli := whatsmeow.NewClient(device, logger)
+	cli.SetMediaHTTPClient(newMediaHTTPClient())
 	client := &Client{
 		cli:        cli,
 		container:  container,
@@ -86,6 +123,9 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 		// agent would reply to itself. whatsmeow exposes this through Info.IsFromMe,
 		// so no guessing on the Kotlin side is required.
 		if evt.Info.IsFromMe {
+			return
+		}
+		if isIgnoredSystemChat(evt.Info.Chat.ToNonAD(), evt.Info.Sender.ToNonAD()) {
 			return
 		}
 
@@ -441,7 +481,7 @@ func (c *Client) GetDisplayName(jidStr string) string {
 		return cached
 	}
 
-	if jid.IsEmpty() {
+	if jid.IsEmpty() || jid.Server == types.BroadcastServer || jid.Server == types.NewsletterServer {
 		return ""
 	}
 	ctx := context.Background()
@@ -489,7 +529,7 @@ func (c *Client) GetBio(jidStr string) string {
 		return cached
 	}
 
-	if jid.IsEmpty() {
+	if jid.IsEmpty() || jid.Server == types.BroadcastServer || jid.Server == types.NewsletterServer {
 		return ""
 	}
 	ctx := context.Background()
@@ -517,7 +557,7 @@ func (c *Client) ResolvePhone(jidStr string) string {
 		return ""
 	}
 	clean := jid.ToNonAD()
-	if clean.Server == types.GroupServer {
+	if clean.Server == types.GroupServer || clean.Server == types.BroadcastServer || clean.Server == types.NewsletterServer {
 		return ""
 	}
 	if clean.Server == types.DefaultUserServer && clean.User != "" {
@@ -1040,6 +1080,7 @@ func (c *Client) rebuildLocked() error {
 	}
 
 	cli := whatsmeow.NewClient(device, c.logger)
+	cli.SetMediaHTTPClient(newMediaHTTPClient())
 	cli.AddEventHandler(func(rawEvt interface{}) {
 		c.handleEvent(rawEvt)
 	})

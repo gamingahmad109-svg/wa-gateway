@@ -1,10 +1,14 @@
 package com.example.ui.chat
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,29 +33,40 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.MarkChatUnread
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -81,10 +96,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -98,7 +115,6 @@ import com.example.wagateway.SilentInboxLogic
 import com.example.wagateway.WaGatewayViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -137,12 +153,74 @@ private fun SilentInboxListView(
     val activeFilter by viewModel.silentFilter.collectAsState()
     val searchQuery by viewModel.silentSearchQuery.collectAsState()
     val statusMessage by viewModel.silentStatusMessage.collectAsState()
+    val downloadConfig by viewModel.silentDownloadConfig.collectAsState()
 
     var showMenu by remember { mutableStateOf(false) }
     var showClearAllDialog by remember { mutableStateOf(false) }
+    var showNewChatDialog by remember { mutableStateOf(false) }
+    var showDeleteSelectedDialog by remember { mutableStateOf(false) }
+    var selectedChatJids by remember { mutableStateOf(emptySet<String>()) }
+
+    val isSelectionMode = selectedChatJids.isNotEmpty()
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.setCustomDownloadFolderUri(uri)
+        }
+    }
+
+    LaunchedEffect(conversations) {
+        if (selectedChatJids.isNotEmpty()) {
+            val existing = conversations.map { it.chatJid }.toSet()
+            val valid = selectedChatJids.intersect(existing)
+            if (valid.size != selectedChatJids.size) {
+                selectedChatJids = valid
+            }
+        }
+    }
 
     val filteredConversations = remember(conversations, activeFilter, searchQuery) {
         SilentInboxLogic.filterSummaries(conversations, activeFilter, searchQuery)
+    }
+
+    if (showNewChatDialog) {
+        StartNewChatDialog(
+            isConnected = isConnected,
+            onDismiss = { showNewChatDialog = false },
+            onConfirm = { phone, initialMsg ->
+                showNewChatDialog = false
+                viewModel.startNewSilentChat(phone, initialMsg)
+            }
+        )
+    }
+
+    if (showDeleteSelectedDialog && selectedChatJids.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { showDeleteSelectedDialog = false },
+            title = { Text("Hapus ${selectedChatJids.size} percakapan lokal?") },
+            text = {
+                Text("Riwayat lokal untuk ${selectedChatJids.size} sesi yang dipilih akan dihapus dari perangkat ini. Chat di WhatsApp resmi tidak terpengaruh.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val targets = selectedChatJids
+                        selectedChatJids = emptySet()
+                        showDeleteSelectedDialog = false
+                        viewModel.deleteSilentChats(targets)
+                    }
+                ) {
+                    Text("Hapus", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteSelectedDialog = false }) {
+                    Text("Batal")
+                }
+            }
+        )
     }
 
     if (showClearAllDialog) {
@@ -156,6 +234,7 @@ private fun SilentInboxListView(
                 TextButton(
                     onClick = {
                         showClearAllDialog = false
+                        selectedChatJids = emptySet()
                         viewModel.clearAllSilentInbox()
                     }
                 ) {
@@ -238,47 +317,156 @@ private fun SilentInboxListView(
             )
         }
 
-        // Search & Filter bar
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
+        // Multi-Select Contextual Toolbar OR Search & Action bar
+        if (isSelectionMode) {
+            val allSelectedPinned = remember(selectedChatJids, conversations) {
+                selectedChatJids.isNotEmpty() && selectedChatJids.all { jid ->
+                    conversations.find { it.chatJid == jid }?.isPinned == true
+                }
+            }
+            val visibleJids = remember(filteredConversations) {
+                filteredConversations.map { it.chatJid }.toSet()
+            }
+
+            Surface(
+                color = AgentSilentIndigo.copy(alpha = 0.14f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("silent_selection_toolbar")
             ) {
-                OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { viewModel.silentSearchQuery.value = it },
-                    placeholder = { Text("Cari kontak, grup, atau isi pesan...", maxLines = 1) },
-                    leadingIcon = {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = { selectedChatJids = emptySet() }) {
                         Icon(
-                            imageVector = Icons.Default.Search,
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Batal pilih",
+                            tint = AgentSilentIndigo
+                        )
+                    }
+
+                    Text(
+                        text = "${selectedChatJids.size} dipilih",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = AgentSilentIndigo,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    IconButton(
+                        onClick = {
+                            selectedChatJids = if (visibleJids.isNotEmpty() && visibleJids.all { it in selectedChatJids }) {
+                                emptySet()
+                            } else {
+                                selectedChatJids + visibleJids
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SelectAll,
+                            contentDescription = "Pilih semua",
+                            tint = AgentSilentIndigo
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val targets = selectedChatJids
+                            selectedChatJids = emptySet()
+                            viewModel.pinSilentChats(targets, !allSelectedPinned)
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PushPin,
+                            contentDescription = if (allSelectedPinned) "Lepas sematkan" else "Sematkan ke atas",
+                            tint = AgentSilentIndigo
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            val targets = selectedChatJids
+                            selectedChatJids = emptySet()
+                            viewModel.markSilentChatsReadLocally(targets)
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.DoneAll,
+                            contentDescription = "Tandai dibaca (Silent)",
+                            tint = AgentSilentIndigo
+                        )
+                    }
+
+                    IconButton(onClick = { showDeleteSelectedDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = "Hapus pilihan",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        } else {
+            // Search, Start New Chat & Filter bar
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { viewModel.silentSearchQuery.value = it },
+                        placeholder = { Text("Cari kontak, grup, pesan...", maxLines = 1) },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { viewModel.silentSearchQuery.value = "" }) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Hapus pencarian",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(22.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("silent_search_field")
+                    )
+
+                    FilledTonalButton(
+                        onClick = { showNewChatDialog = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier
+                            .height(44.dp)
+                            .testTag("silent_new_chat_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Add,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
-                    },
-                    trailingIcon = {
-                        if (searchQuery.isNotEmpty()) {
-                            IconButton(onClick = { viewModel.silentSearchQuery.value = "" }) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Hapus pencarian",
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(22.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("silent_search_field")
-                )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Chat Baru", style = MaterialTheme.typography.labelMedium)
+                    }
 
-                if (conversations.isNotEmpty()) {
                     Box {
                         IconButton(onClick = { showMenu = true }) {
                             Icon(
@@ -290,35 +478,96 @@ private fun SilentInboxListView(
                             expanded = showMenu,
                             onDismissRequest = { showMenu = false }
                         ) {
+                            if (conversations.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Pilih Banyak Sesi") },
+                                    onClick = {
+                                        showMenu = false
+                                        val first = filteredConversations.firstOrNull()?.chatJid
+                                            ?: conversations.firstOrNull()?.chatJid
+                                        if (first != null) {
+                                            selectedChatJids = setOf(first)
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.SelectAll,
+                                            contentDescription = null,
+                                            tint = AgentSilentIndigo
+                                        )
+                                    }
+                                )
+                            }
                             DropdownMenuItem(
-                                text = { Text("Bersihkan Semua Inbox") },
+                                text = { Text("Ubah Folder Unduhan") },
                                 onClick = {
                                     showMenu = false
-                                    showClearAllDialog = true
+                                    folderPickerLauncher.launch(null)
                                 },
                                 leadingIcon = {
                                     Icon(
-                                        imageVector = Icons.Outlined.DeleteOutline,
+                                        imageVector = Icons.Default.FolderOpen,
                                         contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.error
+                                        tint = AgentSilentIndigo
                                     )
                                 }
                             )
+                            if (conversations.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Bersihkan Semua Inbox") },
+                                    onClick = {
+                                        showMenu = false
+                                        showClearAllDialog = true
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Outlined.DeleteOutline,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
                 }
-            }
 
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(SilentInboxFilter.entries) { filter ->
-                    FilterChip(
-                        selected = activeFilter == filter,
-                        onClick = { viewModel.silentFilter.value = filter },
-                        label = { Text(filter.label) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AgentSilentIndigo.copy(alpha = 0.16f),
-                            selectedLabelColor = AgentSilentIndigo
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(SilentInboxFilter.entries) { filter ->
+                        FilterChip(
+                            selected = activeFilter == filter,
+                            onClick = { viewModel.silentFilter.value = filter },
+                            label = { Text(filter.label) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AgentSilentIndigo.copy(alpha = 0.16f),
+                                selectedLabelColor = AgentSilentIndigo
+                            )
                         )
+                    }
+                }
+
+                // Active Download Folder Indicator
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { folderPickerLauncher.launch(null) }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FolderOpen,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Lokasi unduhan: ${downloadConfig.describeTarget()} · Ketuk untuk ubah",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -336,15 +585,29 @@ private fun SilentInboxListView(
                 contentAlignment = Alignment.Center
             ) {
                 if (conversations.isEmpty()) {
-                    EmptyStateCard(
-                        icon = Icons.Outlined.MarkChatUnread,
-                        title = "Belum ada pesan masuk",
-                        subtitle = if (isConnected) {
-                            "Semua pesan masuk WhatsApp (pribadi & grup, teks & media) akan otomatis tersimpan di sini untuk dibaca diam-diam."
-                        } else {
-                            "Hubungkan WhatsApp Gateway di Beranda terlebih dahulu agar pesan masuk dapat direkam ke Silent Inbox."
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        EmptyStateCard(
+                            icon = Icons.Outlined.MarkChatUnread,
+                            title = "Belum ada pesan masuk",
+                            subtitle = if (isConnected) {
+                                "Semua pesan masuk WhatsApp (pribadi & grup, teks & media) akan otomatis tersimpan di sini, atau mulai chat baru ke nomor tujuan."
+                            } else {
+                                "Hubungkan WhatsApp Gateway di Beranda terlebih dahulu agar pesan masuk dapat direkam ke Silent Inbox."
+                            }
+                        )
+                        Button(onClick = { showNewChatDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Mulai Chat Baru")
                         }
-                    )
+                    }
                 } else {
                     EmptyStateCard(
                         icon = Icons.Default.Search,
@@ -361,9 +624,29 @@ private fun SilentInboxListView(
                 contentPadding = PaddingValues(vertical = 4.dp)
             ) {
                 items(filteredConversations, key = { it.chatJid }) { item ->
+                    val isSelected = item.chatJid in selectedChatJids
                     SilentConversationRow(
                         summary = item,
-                        onClick = { viewModel.openSilentChat(item.chatJid) }
+                        isSelectionMode = isSelectionMode,
+                        isSelected = isSelected,
+                        onClick = {
+                            if (isSelectionMode) {
+                                selectedChatJids = if (isSelected) {
+                                    selectedChatJids - item.chatJid
+                                } else {
+                                    selectedChatJids + item.chatJid
+                                }
+                            } else {
+                                viewModel.openSilentChat(item.chatJid)
+                            }
+                        },
+                        onLongClick = {
+                            selectedChatJids = if (isSelected) {
+                                selectedChatJids - item.chatJid
+                            } else {
+                                selectedChatJids + item.chatJid
+                            }
+                        }
                     )
                     HorizontalDivider(
                         color = MaterialTheme.colorScheme.outline.copy(alpha = 0.12f),
@@ -376,36 +659,154 @@ private fun SilentInboxListView(
 }
 
 @Composable
+private fun StartNewChatDialog(
+    isConnected: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (phoneOrJid: String, initialMessage: String) -> Unit
+) {
+    var targetInput by remember { mutableStateOf("") }
+    var initialMsgInput by remember { mutableStateOf("") }
+    val normalizedPreview = remember(targetInput) {
+        SilentInboxLogic.normalizeTargetJid(targetInput)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Mulai Chat WhatsApp Baru",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Masukkan nomor HP (contoh: 081234567890 atau +6281234567890) atau JID untuk langsung memulai chat.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = targetInput,
+                    onValueChange = { targetInput = it },
+                    label = { Text("Nomor WhatsApp / JID") },
+                    placeholder = { Text("081234567890") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Phone,
+                        imeAction = ImeAction.Next
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("new_chat_phone_input")
+                )
+
+                if (normalizedPreview != null) {
+                    val formatted = SilentInboxLogic.formatInternationalPhone(normalizedPreview)
+                        .ifBlank { normalizedPreview }
+                    Text(
+                        text = "Tujuan valid: $formatted",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AgentWhatsAppGreen
+                    )
+                } else if (targetInput.isNotBlank()) {
+                    Text(
+                        text = "Format nomor belum valid (minimal 7 digit, tidak boleh status/channel).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                OutlinedTextField(
+                    value = initialMsgInput,
+                    onValueChange = { initialMsgInput = it },
+                    label = { Text("Pesan pertama (opsional)") },
+                    placeholder = {
+                        Text(
+                            if (isConnected) "Halo, permisi..."
+                            else "Gateway terputus — Anda tetap bisa buka ruang chat dulu"
+                        )
+                    },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = normalizedPreview != null,
+                onClick = { onConfirm(targetInput, initialMsgInput) }
+            ) {
+                Text(if (initialMsgInput.isNotBlank()) "Buka & Kirim" else "Buka Chat")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal")
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun SilentConversationRow(
     summary: SilentConversationSummary,
-    onClick: () -> Unit
+    isSelectionMode: Boolean,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
 ) {
     val timeText = remember(summary.lastTimestamp) {
-        formatConversationTime(summary.lastTimestamp)
+        if (summary.lastTimestamp > 0L) formatConversationTime(summary.lastTimestamp) else "Baru"
     }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .background(
+                if (isSelected) AgentSilentIndigo.copy(alpha = 0.10f) else Color.Transparent
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        if (isSelectionMode) {
+            Checkbox(
+                checked = isSelected,
+                onCheckedChange = { onClick() },
+                modifier = Modifier.padding(end = 6.dp)
+            )
+        }
+
         // Avatar
         Box(
             modifier = Modifier
                 .size(44.dp)
                 .clip(CircleShape)
                 .background(
-                    if (summary.isGroup) MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
+                    if (isSelected) AgentSilentIndigo
+                    else if (summary.isGroup) MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
                     else AgentSilentIndigo.copy(alpha = 0.14f)
                 ),
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = if (summary.isGroup) Icons.Default.Group else Icons.Default.Person,
+                imageVector = when {
+                    isSelected -> Icons.Default.Check
+                    summary.isGroup -> Icons.Default.Group
+                    else -> Icons.Default.Person
+                },
                 contentDescription = null,
-                tint = if (summary.isGroup) MaterialTheme.colorScheme.secondary else AgentSilentIndigo,
+                tint = when {
+                    isSelected -> Color.White
+                    summary.isGroup -> MaterialTheme.colorScheme.secondary
+                    else -> AgentSilentIndigo
+                },
                 modifier = Modifier.size(22.dp)
             )
         }
@@ -426,7 +827,16 @@ private fun SilentConversationRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                if (summary.isPinned) {
+                    Icon(
+                        imageVector = Icons.Default.PushPin,
+                        contentDescription = "Disematkan",
+                        tint = AgentSilentIndigo,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
                 Text(
                     text = timeText,
                     style = MaterialTheme.typography.labelSmall,
@@ -520,18 +930,34 @@ private fun SilentThreadView(
     viewModel: WaGatewayViewModel,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val conversations by viewModel.silentConversations.collectAsState()
     val messages by viewModel.selectedSilentMessages.collectAsState()
     val replyInput by viewModel.silentReplyInput.collectAsState()
     val isSending by viewModel.isSendingSilentReply.collectAsState()
     val isConnected by viewModel.isConnected.collectAsState()
     val downloadingIds by viewModel.downloadingSilentMediaIds.collectAsState()
     val statusMessage by viewModel.silentStatusMessage.collectAsState()
+    val downloadConfig by viewModel.silentDownloadConfig.collectAsState()
+
+    val currentSummary = remember(conversations, chatJid) {
+        conversations.find { it.chatJid == chatJid }
+    }
+    val isPinned = currentSummary?.isPinned == true
 
     val isGroup = remember(chatJid, messages) {
         chatJid.endsWith("@g.us") || messages.any { it.isGroup }
     }
-    val identity = remember(chatJid, isGroup, messages) {
-        SilentInboxLogic.resolveConversationIdentity(chatJid, isGroup, messages)
+    val identity = remember(chatJid, isGroup, messages, currentSummary) {
+        if (messages.isEmpty() && currentSummary != null) {
+            com.example.wagateway.SilentConversationIdentity(
+                displayTitle = currentSummary.displayTitle,
+                displayPhone = currentSummary.displayPhone,
+                displayBio = currentSummary.displayBio
+            )
+        } else {
+            SilentInboxLogic.resolveConversationIdentity(chatJid, isGroup, messages)
+        }
     }
     val displayTitle = identity.displayTitle
     val displayPhone = identity.displayPhone
@@ -544,6 +970,27 @@ private fun SilentThreadView(
     val clipboardManager = LocalClipboardManager.current
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showProfileDialog by remember { mutableStateOf(false) }
+
+    // Outgoing media attachment states
+    var pendingPickerType by remember { mutableStateOf<String?>(null) }
+    var pendingAttachmentUri by remember { mutableStateOf<Uri?>(null) }
+    var pendingAttachmentType by remember { mutableStateOf<String?>(null) }
+    var pendingAttachmentName by remember { mutableStateOf("") }
+    var sendAsVoiceNote by remember { mutableStateOf(false) }
+    var showAttachMenu by remember { mutableStateOf(false) }
+
+    val mediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val pickedType = pendingPickerType
+        if (uri != null && pickedType != null) {
+            pendingAttachmentUri = uri
+            pendingAttachmentType = pickedType
+            pendingAttachmentName = SilentMediaUriHelper.resolveDisplayName(context, uri.toString(), "media")
+            sendAsVoiceNote = pickedType == SilentMessageEntity.MEDIA_TYPE_AUDIO
+        }
+        pendingPickerType = null
+    }
 
     // Scroll to newest message and keep local unread cleared while viewing this thread
     LaunchedEffect(messages.size) {
@@ -746,6 +1193,14 @@ private fun SilentThreadView(
                     }
                 }
 
+                IconButton(onClick = { viewModel.toggleSilentPin(chatJid, isPinned) }) {
+                    Icon(
+                        imageVector = Icons.Default.PushPin,
+                        contentDescription = if (isPinned) "Lepas sematkan chat" else "Sematkan chat",
+                        tint = if (isPinned) AgentSilentIndigo else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
                 IconButton(onClick = { showDeleteDialog = true }) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteOutline,
@@ -826,30 +1281,47 @@ private fun SilentThreadView(
         }
 
         // Messages list
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            items(messages, key = { it.id }) { msg ->
-                SilentMessageBubble(
-                    message = msg,
-                    showSenderLabel = isGroup && !msg.isOutgoing,
-                    isDownloadingMedia = downloadingIds.contains(msg.id),
-                    canDownloadMedia = msg.localMediaPath.isNotBlank() || viewModel.hasDownloadableSilentMedia(msg.id),
-                    onDownloadMedia = { viewModel.downloadSilentMedia(msg) },
-                    onCopyText = {
-                        val copyable = msg.content.ifBlank { SilentInboxLogic.formatMessagePreview(msg) }
-                        clipboardManager.setText(AnnotatedString(copyable))
-                    }
+        if (messages.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                EmptyStateCard(
+                    icon = Icons.Outlined.MarkChatUnread,
+                    title = "Siap memulai chat",
+                    subtitle = "Kirim pesan teks atau lampirkan foto, video, audio, maupun dokumen ke $displayTitle melalui panel di bawah."
                 )
+            }
+        } else {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(messages, key = { it.id }) { msg ->
+                    SilentMessageBubble(
+                        message = msg,
+                        showSenderLabel = isGroup && !msg.isOutgoing,
+                        isDownloadingMedia = downloadingIds.contains(msg.id),
+                        canDownloadMedia = msg.localMediaPath.isNotBlank() || viewModel.hasDownloadableSilentMedia(msg.id),
+                        downloadLocationLabel = downloadConfig.describeTarget(),
+                        onDownloadMedia = { viewModel.downloadSilentMedia(msg) },
+                        onCopyText = {
+                            val copyable = msg.content.ifBlank { SilentInboxLogic.formatMessagePreview(msg) }
+                            clipboardManager.setText(AnnotatedString(copyable))
+                        }
+                    )
+                }
             }
         }
 
-        // Reply Input Composer
+        // Reply & Media Composer
         Surface(
             tonalElevation = 2.dp,
             modifier = Modifier.fillMaxWidth()
@@ -861,24 +1333,190 @@ private fun SilentThreadView(
             ) {
                 if (pendingReceiptCount > 0) {
                     Text(
-                        text = "Mengirim balasan akan menandai $pendingReceiptCount pesan masuk sebagai dibaca (centang biru normal)",
+                        text = "Mengirim pesan akan menandai $pendingReceiptCount pesan masuk sebagai dibaca (centang biru normal)",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                         color = AgentSilentIndigo,
                         modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
                     )
                 }
 
+                // Staged Media Attachment Preview Strip
+                if (pendingAttachmentUri != null && pendingAttachmentType != null) {
+                    Surface(
+                        color = AgentSilentIndigo.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                val attachIcon = when (pendingAttachmentType) {
+                                    SilentMessageEntity.MEDIA_TYPE_IMAGE -> Icons.Default.Image
+                                    SilentMessageEntity.MEDIA_TYPE_VIDEO -> Icons.Default.Videocam
+                                    SilentMessageEntity.MEDIA_TYPE_AUDIO -> Icons.Default.GraphicEq
+                                    else -> Icons.Default.Description
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(
+                                        imageVector = attachIcon,
+                                        contentDescription = null,
+                                        tint = AgentSilentIndigo,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = pendingAttachmentName.ifBlank { "Media siap dikirim" },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        pendingAttachmentUri = null
+                                        pendingAttachmentType = null
+                                        pendingAttachmentName = ""
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Batalkan lampiran",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+
+                            if (pendingAttachmentType == SilentMessageEntity.MEDIA_TYPE_AUDIO) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "Kirim sebagai Voice Note (PTT)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Switch(
+                                        checked = sendAsVoiceNote,
+                                        onCheckedChange = { sendAsVoiceNote = it }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val hasOutgoingContent = replyInput.isNotBlank() || pendingAttachmentUri != null
+                val sendAction = {
+                    val stagedUri = pendingAttachmentUri
+                    val stagedType = pendingAttachmentType
+                    if (stagedUri != null && stagedType != null) {
+                        pendingAttachmentUri = null
+                        pendingAttachmentType = null
+                        pendingAttachmentName = ""
+                        viewModel.sendSilentMediaFromUri(
+                            uri = stagedUri,
+                            mediaType = stagedType,
+                            caption = replyInput,
+                            voiceNote = sendAsVoiceNote
+                        )
+                    } else if (replyInput.isNotBlank()) {
+                        viewModel.sendSilentReply()
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Box {
+                        IconButton(
+                            onClick = { showAttachMenu = true },
+                            enabled = !isSending
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AttachFile,
+                                contentDescription = "Lampirkan media",
+                                tint = if (pendingAttachmentUri != null) AgentSilentIndigo
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = showAttachMenu,
+                            onDismissRequest = { showAttachMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Foto") },
+                                onClick = {
+                                    showAttachMenu = false
+                                    pendingPickerType = SilentMessageEntity.MEDIA_TYPE_IMAGE
+                                    mediaPickerLauncher.launch(arrayOf("image/*"))
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Image, contentDescription = null, tint = AgentSilentIndigo)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Video") },
+                                onClick = {
+                                    showAttachMenu = false
+                                    pendingPickerType = SilentMessageEntity.MEDIA_TYPE_VIDEO
+                                    mediaPickerLauncher.launch(arrayOf("video/*"))
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Videocam, contentDescription = null, tint = AgentSilentIndigo)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Audio / Voice Note") },
+                                onClick = {
+                                    showAttachMenu = false
+                                    pendingPickerType = SilentMessageEntity.MEDIA_TYPE_AUDIO
+                                    mediaPickerLauncher.launch(arrayOf("audio/*"))
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.GraphicEq, contentDescription = null, tint = AgentSilentIndigo)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Dokumen") },
+                                onClick = {
+                                    showAttachMenu = false
+                                    pendingPickerType = SilentMessageEntity.MEDIA_TYPE_DOCUMENT
+                                    mediaPickerLauncher.launch(arrayOf("*/*"))
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Description, contentDescription = null, tint = AgentSilentIndigo)
+                                }
+                            )
+                        }
+                    }
+
                     OutlinedTextField(
                         value = replyInput,
                         onValueChange = { viewModel.silentReplyInput.value = it },
                         placeholder = {
                             Text(
-                                if (isConnected) "Balas ke WhatsApp (aktifkan centang biru)..."
-                                else "Gateway terputus — hubungkan untuk membalas"
+                                when {
+                                    !isConnected -> "Gateway terputus — hubungkan untuk mengirim"
+                                    pendingAttachmentUri != null -> "Tambah keterangan media (opsional)..."
+                                    else -> "Tulis pesan ke WhatsApp..."
+                                }
                             )
                         },
                         modifier = Modifier
@@ -895,7 +1533,7 @@ private fun SilentThreadView(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(
                             onSend = {
-                                if (!isSending && replyInput.isNotBlank()) viewModel.sendSilentReply()
+                                if (!isSending && hasOutgoingContent) sendAction()
                             }
                         )
                     )
@@ -907,11 +1545,11 @@ private fun SilentThreadView(
                             .size(46.dp)
                             .clip(CircleShape)
                             .background(
-                                if (replyInput.isNotBlank() && !isSending) AgentWhatsAppGreen
+                                if (hasOutgoingContent && !isSending) AgentWhatsAppGreen
                                 else MaterialTheme.colorScheme.surfaceVariant
                             )
-                            .clickable(enabled = replyInput.isNotBlank() && !isSending) {
-                                viewModel.sendSilentReply()
+                            .clickable(enabled = hasOutgoingContent && !isSending) {
+                                sendAction()
                             }
                             .testTag("silent_reply_send_button"),
                         contentAlignment = Alignment.Center
@@ -925,8 +1563,8 @@ private fun SilentThreadView(
                         } else {
                             Icon(
                                 imageVector = Icons.Default.Send,
-                                contentDescription = "Kirim Balasan",
-                                tint = if (replyInput.isNotBlank()) Color.White
+                                contentDescription = "Kirim Pesan / Media",
+                                tint = if (hasOutgoingContent) Color.White
                                 else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(20.dp)
                             )
@@ -944,6 +1582,7 @@ private fun SilentMessageBubble(
     showSenderLabel: Boolean,
     isDownloadingMedia: Boolean,
     canDownloadMedia: Boolean,
+    downloadLocationLabel: String,
     onDownloadMedia: () -> Unit,
     onCopyText: () -> Unit
 ) {
@@ -992,6 +1631,7 @@ private fun SilentMessageBubble(
                             message = message,
                             isDownloading = isDownloadingMedia,
                             canDownload = canDownloadMedia,
+                            downloadLocationLabel = downloadLocationLabel,
                             onDownload = onDownloadMedia
                         )
                         if (message.content.isNotBlank()) {
@@ -1066,36 +1706,156 @@ private fun SilentMediaAttachmentCard(
     message: SilentMessageEntity,
     isDownloading: Boolean,
     canDownload: Boolean,
+    downloadLocationLabel: String,
     onDownload: () -> Unit
 ) {
-    val localFile = remember(message.localMediaPath) {
-        if (message.localMediaPath.isNotBlank()) File(message.localMediaPath) else null
+    val context = LocalContext.current
+    val hasLocalFile = remember(message.localMediaPath) {
+        SilentMediaUriHelper.isMediaReadable(context, message.localMediaPath)
     }
-    val hasLocalFile = localFile != null && localFile.exists() && localFile.length() > 0L
+    val localDisplayName = remember(message.localMediaPath, message.fileName) {
+        if (hasLocalFile) {
+            SilentMediaUriHelper.resolveDisplayName(
+                context = context,
+                pathOrUri = message.localMediaPath,
+                fallback = message.fileName.ifBlank { "media" }
+            )
+        } else {
+            message.fileName
+        }
+    }
 
+    var showImageViewer by remember { mutableStateOf(false) }
+    var showVideoPlayer by remember { mutableStateOf(false) }
+
+    // 1. In-app Image Preview + Fullscreen Viewer Dialog
     if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_IMAGE && hasLocalFile) {
         val bitmap by produceState<Bitmap?>(initialValue = null, key1 = message.localMediaPath) {
             value = withContext(Dispatchers.IO) {
-                try {
-                    BitmapFactory.decodeFile(message.localMediaPath)
-                } catch (_: Exception) {
-                    null
-                }
+                SilentMediaUriHelper.loadPreviewBitmap(context, message.localMediaPath)
             }
         }
 
         if (bitmap != null) {
-            Image(
-                bitmap = bitmap!!.asImageBitmap(),
-                contentDescription = message.content.ifBlank { "Foto masuk" },
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 220.dp)
-                    .clip(RoundedCornerShape(10.dp))
-            )
+            if (showImageViewer) {
+                InAppImageViewerDialog(
+                    bitmap = bitmap!!,
+                    pathOrUri = message.localMediaPath,
+                    caption = message.content,
+                    mimeType = message.mimeType,
+                    onDismiss = { showImageViewer = false }
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Image(
+                    bitmap = bitmap!!.asImageBitmap(),
+                    contentDescription = message.content.ifBlank { "Foto" },
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showImageViewer = true }
+                )
+                Text(
+                    text = "Ketuk foto untuk memperbesar · ${localDisplayName.ifBlank { "Tersimpan" }}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             return
         }
+    }
+
+    // 2. Inline Audio / Voice Note Player directly inside chat bubble
+    if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_AUDIO && hasLocalFile) {
+        InAppAudioPlayer(
+            pathOrUri = message.localMediaPath,
+            mimeType = message.mimeType,
+            title = localDisplayName.ifBlank { "Voice Note / Audio" }
+        )
+        return
+    }
+
+    // 3. Video Card with In-App Video Player Dialog
+    if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_VIDEO && hasLocalFile) {
+        if (showVideoPlayer) {
+            InAppVideoPlayerDialog(
+                pathOrUri = message.localMediaPath,
+                title = localDisplayName.ifBlank { "Video" },
+                mimeType = message.mimeType,
+                onDismiss = { showVideoPlayer = false }
+            )
+        }
+        Card(
+            shape = RoundedCornerShape(10.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.Videocam,
+                        contentDescription = null,
+                        tint = AgentSilentIndigo,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = localDisplayName.ifBlank { "Video" },
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Tersimpan lokal · Siap diputar di dalam app",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = AgentWhatsAppGreen
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { showVideoPlayer = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Putar Video", style = MaterialTheme.typography.labelSmall)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            SilentMediaUriHelper.openExternal(context, message.localMediaPath, message.mimeType)
+                        },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Buka Eksternal", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+        return
     }
 
     val (icon, label) = when (message.mediaType) {
@@ -1126,7 +1886,7 @@ private fun SilentMediaAttachmentCard(
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = label,
+                        text = localDisplayName.ifBlank { label },
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -1146,10 +1906,27 @@ private fun SilentMediaAttachmentCard(
 
             if (hasLocalFile) {
                 Text(
-                    text = "Tersimpan lokal: ${localFile!!.name}",
+                    text = "Tersimpan di $downloadLocationLabel: $localDisplayName",
                     style = MaterialTheme.typography.labelSmall,
-                    color = AgentWhatsAppGreen
+                    color = AgentWhatsAppGreen,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
+                OutlinedButton(
+                    onClick = {
+                        SilentMediaUriHelper.openExternal(context, message.localMediaPath, message.mimeType)
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.height(30.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text("Buka Dokumen", style = MaterialTheme.typography.labelSmall)
+                }
             } else if (canDownload) {
                 OutlinedButton(
                     onClick = onDownload,
@@ -1165,7 +1942,7 @@ private fun SilentMediaAttachmentCard(
                             color = AgentSilentIndigo
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Mengunduh...", style = MaterialTheme.typography.labelSmall)
+                        Text("Mengunduh ke $downloadLocationLabel...", style = MaterialTheme.typography.labelSmall)
                     } else {
                         Icon(
                             imageVector = Icons.Default.Download,
@@ -1178,7 +1955,7 @@ private fun SilentMediaAttachmentCard(
                 }
             } else {
                 Text(
-                    text = "Media diterima pada sesi sebelumnya (unduh hanya tersedia pada sesi aktif).",
+                    text = "Payload media tidak tersedia atau telah dihapus dari perangkat.",
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

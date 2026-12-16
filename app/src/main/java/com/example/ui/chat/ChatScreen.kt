@@ -37,10 +37,15 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -51,10 +56,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -80,6 +87,7 @@ import com.example.agent.loop.AgentState
 import com.example.agent.loop.isBusy
 import com.example.agent.model.AgentMessage
 import com.example.agent.model.AgentRole
+import com.example.agent.model.AgentSession
 import com.example.ui.components.EmptyStateCard
 import com.example.ui.theme.AgentEmerald
 import com.example.ui.theme.AgentSilentIndigo
@@ -110,11 +118,29 @@ fun ChatScreen(
     val clipboardManager = LocalClipboardManager.current
     val listState = rememberLazyListState()
     var showMenu by remember { mutableStateOf(false) }
+    var showManageSessionsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(messages.size, isBusy) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }
+    }
+
+    if (showManageSessionsDialog) {
+        ManageAgentSessionsDialog(
+            sessions = sessions,
+            onDismiss = { showManageSessionsDialog = false },
+            onPinSelected = { ids, pin ->
+                viewModel.pinAgentSessions(ids, pin)
+            },
+            onDeleteSelected = { ids ->
+                viewModel.deleteAgentSessions(ids)
+            },
+            onSelectSession = { sessionId ->
+                viewModel.selectSession(sessionId)
+                showManageSessionsDialog = false
+            }
+        )
     }
 
     Column(
@@ -227,6 +253,15 @@ fun ChatScreen(
                                         maxLines = 1
                                     )
                                 },
+                                leadingIcon = if (session.isPinned) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Default.PushPin,
+                                            contentDescription = "Disematkan",
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                } else null,
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                                     selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
@@ -247,7 +282,8 @@ fun ChatScreen(
                         )
                     }
 
-                    if (selectedSessionId != null) {
+                    if (sessions.isNotEmpty() || selectedSessionId != null) {
+                        val activeSession = sessions.find { it.sessionId == selectedSessionId }
                         Box {
                             IconButton(
                                 onClick = { showMenu = true },
@@ -265,52 +301,91 @@ fun ChatScreen(
                                 expanded = showMenu,
                                 onDismissRequest = { showMenu = false }
                             ) {
-                                DropdownMenuItem(
-                                    text = { Text("Ringkas ke Episodik (/compact)") },
-                                    onClick = {
-                                        showMenu = false
-                                        selectedSessionId?.let { viewModel.compactSession(it) }
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Default.Compress,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Bersihkan Riwayat") },
-                                    onClick = {
-                                        showMenu = false
-                                        selectedSessionId?.let { viewModel.clearSessionHistory(it) }
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Outlined.DeleteOutline,
-                                            contentDescription = null
-                                        )
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            "Hapus Sesi Ini",
-                                            color = MaterialTheme.colorScheme.error
-                                        )
-                                    },
-                                    onClick = {
-                                        showMenu = false
-                                        selectedSessionId?.let { viewModel.deleteSession(it) }
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Outlined.DeleteOutline,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.error
-                                        )
-                                    }
-                                )
+                                if (activeSession != null) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(if (activeSession.isPinned) "Lepas Sematkan Sesi" else "Sematkan Sesi Ini")
+                                        },
+                                        onClick = {
+                                            showMenu = false
+                                            viewModel.toggleAgentSessionPinned(
+                                                activeSession.sessionId,
+                                                activeSession.isPinned
+                                            )
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.PushPin,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    )
+                                }
+                                if (sessions.isNotEmpty()) {
+                                    DropdownMenuItem(
+                                        text = { Text("Pilih & Kelola Sesi") },
+                                        onClick = {
+                                            showMenu = false
+                                            showManageSessionsDialog = true
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.SelectAll,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    )
+                                }
+                                if (selectedSessionId != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Ringkas ke Episodik (/compact)") },
+                                        onClick = {
+                                            showMenu = false
+                                            selectedSessionId?.let { viewModel.compactSession(it) }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Compress,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Bersihkan Riwayat") },
+                                        onClick = {
+                                            showMenu = false
+                                            selectedSessionId?.let { viewModel.clearSessionHistory(it) }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Outlined.DeleteOutline,
+                                                contentDescription = null
+                                            )
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                "Hapus Sesi Ini",
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        },
+                                        onClick = {
+                                            showMenu = false
+                                            selectedSessionId?.let { viewModel.deleteSession(it) }
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Outlined.DeleteOutline,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -749,4 +824,178 @@ fun AgentThinkingBubble(
             }
         }
     }
+}
+
+@Composable
+private fun ManageAgentSessionsDialog(
+    sessions: List<AgentSession>,
+    onDismiss: () -> Unit,
+    onPinSelected: (Set<String>, Boolean) -> Unit,
+    onDeleteSelected: (Set<String>) -> Unit,
+    onSelectSession: (String) -> Unit
+) {
+    var selectedIds by remember { mutableStateOf(emptySet<String>()) }
+    val allIds = remember(sessions) { sessions.map { it.sessionId }.toSet() }
+    val allSelected = allIds.isNotEmpty() && selectedIds.containsAll(allIds)
+    val allSelectedPinned = selectedIds.isNotEmpty() && selectedIds.all { id ->
+        sessions.find { it.sessionId == id }?.isPinned == true
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Pilih & Kelola Sesi AI",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                if (sessions.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            selectedIds = if (allSelected) emptySet() else allIds
+                        }
+                    ) {
+                        Text(if (allSelected) "Batal Semua" else "Pilih Semua")
+                    }
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (sessions.isEmpty()) {
+                    Text(
+                        text = "Belum ada sesi percakapan AI tersimpan.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(sessions, key = { it.sessionId }) { session ->
+                            val checked = session.sessionId in selectedIds
+                            val label = session.conversationId.ifBlank { "Sesi ${session.sessionId.take(4)}" }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (checked) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedIds = if (checked) {
+                                            selectedIds - session.sessionId
+                                        } else {
+                                            selectedIds + session.sessionId
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Checkbox(
+                                        checked = checked,
+                                        onCheckedChange = {
+                                            selectedIds = if (checked) {
+                                                selectedIds - session.sessionId
+                                            } else {
+                                                selectedIds + session.sessionId
+                                            }
+                                        }
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (session.isPinned) {
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Icon(
+                                                    imageVector = Icons.Default.PushPin,
+                                                    contentDescription = "Disematkan",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = session.lastMessagePreview?.takeIf { it.isNotBlank() }
+                                                ?: "${session.messageCount} pesan",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    TextButton(onClick = { onSelectSession(session.sessionId) }) {
+                                        Text("Buka", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (selectedIds.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = {
+                                    val targets = selectedIds
+                                    selectedIds = emptySet()
+                                    onPinSelected(targets, !allSelectedPinned)
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.PushPin,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(if (allSelectedPinned) "Lepas Pin" else "Sematkan")
+                            }
+                            Button(
+                                onClick = {
+                                    val targets = selectedIds
+                                    selectedIds = emptySet()
+                                    onDeleteSelected(targets)
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Hapus (${selectedIds.size})")
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Tutup")
+            }
+        }
+    )
 }

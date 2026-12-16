@@ -34,6 +34,8 @@ data class AgentSession(
     val title: String? = null,
     val lastMessagePreview: String? = null,
     val messageCount: Int = 0,
+    val isPinned: Boolean = false,
+    val pinnedAt: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )

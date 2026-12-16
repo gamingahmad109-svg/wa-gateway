@@ -1,5 +1,7 @@
 package com.example.ui.settings
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -20,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Psychology
@@ -69,6 +72,7 @@ import com.example.ui.theme.AgentEmerald
 import com.example.ui.theme.AgentSilentIndigo
 import com.example.ui.theme.AgentSky
 import com.example.ui.theme.AgentWhatsAppGreen
+import com.example.wagateway.DownloadLocationMode
 import com.example.wagateway.WaGatewayViewModel
 
 @Composable
@@ -122,6 +126,15 @@ fun SettingsScreen(
     val visionApiKey by viewModel.visionApiKey.collectAsState()
     val visionModelId by viewModel.visionModelId.collectAsState()
     val visionGeminiNative by viewModel.visionGeminiNative.collectAsState()
+    val downloadConfig by viewModel.silentDownloadConfig.collectAsState()
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.setCustomDownloadFolderUri(uri)
+        }
+    }
 
     // Separate visibility states so toggling API Key does not reveal Browser passwords
     var showApiKey by remember { mutableStateOf(false) }
@@ -131,6 +144,7 @@ fun SettingsScreen(
     // Collapsible sections — Model starts open; others stay compact until tapped
     var expandModel by remember { mutableStateOf(true) }
     var expandPersona by remember { mutableStateOf(false) }
+    var expandMediaStorage by remember { mutableStateOf(false) }
     var expandSecurity by remember { mutableStateOf(pendingApprovals.isNotEmpty()) }
     var expandMemory by remember { mutableStateOf(false) }
     var expandVision by remember { mutableStateOf(false) }
@@ -367,6 +381,72 @@ fun SettingsScreen(
                 Spacer(modifier = Modifier.width(8.dp))
                 Text("Simpan System Prompt")
             }
+        }
+
+        // 2b-extra. Penyimpanan & Unduhan Media Silent Mode
+        CollapsibleSectionCard(
+            title = "Folder Unduhan Media",
+            summary = downloadConfig.describeTarget(),
+            icon = Icons.Default.FolderOpen,
+            accentColor = AgentSilentIndigo,
+            expanded = expandMediaStorage,
+            onToggle = { expandMediaStorage = !expandMediaStorage }
+        ) {
+            Text(
+                text = "Lokasi aktif: ${downloadConfig.describeTarget()}",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = AgentSilentIndigo
+            )
+            Text(
+                text = "Foto, video, audio, dan dokumen yang diunduh di Silent Inbox akan disimpan ke lokasi ini tanpa mengirim centang biru.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                    onClick = { folderPickerLauncher.launch(null) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Icon(imageVector = Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Pilih Folder Kustom")
+                }
+                OutlinedButton(
+                    onClick = { viewModel.resetDownloadFolder() },
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Default")
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { viewModel.setDownloadLocationMode(DownloadLocationMode.PUBLIC_DOWNLOADS) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Downloads/WAGateway", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(
+                    onClick = { viewModel.setDownloadLocationMode(DownloadLocationMode.APP_INTERNAL) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("Privat App", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            SettingSwitchRow(
+                title = "Auto-Unduh Foto & Audio Kecil",
+                subtitle = "Unduh foto dan voice note otomatis di latar belakang (tanpa centang biru) agar langsung bisa diputar/dilihat",
+                checked = downloadConfig.autoDownloadSmallMedia,
+                onCheckedChange = { viewModel.setAutoDownloadSmallMedia(it) }
+            )
         }
 
         // 2c. Keamanan & Akses

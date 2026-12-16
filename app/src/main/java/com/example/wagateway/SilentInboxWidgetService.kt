@@ -41,10 +41,10 @@ private class SilentInboxRemoteViewsFactory(
     private fun loadData() {
         items = try {
             runBlocking(Dispatchers.IO) {
-                val recent = AgentDatabase.getInstance(context)
-                    .silentMessageDao()
-                    .getRecentMessages(200)
-                SilentInboxLogic.buildSummaries(recent).take(15)
+                val db = AgentDatabase.getInstance(context)
+                val recent = db.silentMessageDao().getRecentMessages(200)
+                val meta = db.silentChatMetaDao().getAll()
+                SilentInboxLogic.buildSummaries(recent, meta).take(15)
             }
         } catch (_: Exception) {
             emptyList()

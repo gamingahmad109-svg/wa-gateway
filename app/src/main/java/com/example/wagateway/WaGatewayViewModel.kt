@@ -2,9 +2,13 @@ package com.example.wagateway
 
 import android.app.Application
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.agent.bridge.WhatsAppAgentBridge
 import com.example.agent.browser.BrowserAutomationManager
 import com.example.agent.browser.SiteCredential
@@ -93,6 +97,8 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val _silentStatusMessage = MutableStateFlow<String?>(null)
     val silentStatusMessage: StateFlow<String?> = _silentStatusMessage.asStateFlow()
+
+    val silentDownloadConfig: StateFlow<SilentMediaDownloadConfig> = agentBridge.silentMediaStore.config
 
     /** Incremented when a notification or home screen widget requests opening Silent Inbox directly. */
     private val _silentOpenRequestCount = MutableStateFlow(0)
@@ -574,6 +580,43 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
     fun hasDownloadableSilentMedia(messageId: String): Boolean =
         agentBridge.silentInboxRepository.hasDownloadablePayload(messageId)
 
+    fun setCustomDownloadFolderUri(uri: Uri) {
+        agentBridge.silentMediaStore.setCustomTreeUri(uri).fold(
+            onSuccess = { cfg ->
+                _sendFeedback.value = "Folder unduhan diatur ke: ${cfg.describeTarget()}"
+                _silentStatusMessage.value = "Folder unduhan diatur ke: ${cfg.describeTarget()}"
+            },
+            onFailure = { err ->
+                val msg = "Gagal mengatur folder unduhan: ${err.message}"
+                _sendFeedback.value = msg
+                _silentStatusMessage.value = msg
+            }
+        )
+    }
+
+    fun setDownloadLocationMode(mode: DownloadLocationMode) {
+        val cfg = agentBridge.silentMediaStore.setLocationMode(mode)
+        val msg = "Lokasi unduhan diubah ke: ${cfg.describeTarget()}"
+        _sendFeedback.value = msg
+        _silentStatusMessage.value = msg
+    }
+
+    fun resetDownloadFolder() {
+        val cfg = agentBridge.silentMediaStore.resetToDefaultLocation()
+        val msg = "Lokasi unduhan dikembalikan ke default: ${cfg.describeTarget()}"
+        _sendFeedback.value = msg
+        _silentStatusMessage.value = msg
+    }
+
+    fun setAutoDownloadSmallMedia(enabled: Boolean) {
+        agentBridge.silentMediaStore.setAutoDownloadSmallMedia(enabled)
+        _sendFeedback.value = if (enabled) {
+            "Auto-unduh foto & audio kecil diaktifkan (tanpa centang biru)."
+        } else {
+            "Auto-unduh otomatis dimatikan."
+        }
+    }
+
     fun downloadSilentMedia(message: SilentMessageEntity) {
         if (_downloadingSilentMediaIds.value.contains(message.id)) return
         viewModelScope.launch {
@@ -581,13 +624,104 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
             val result = agentBridge.silentInboxRepository.downloadMediaLocally(message)
             _downloadingSilentMediaIds.value = _downloadingSilentMediaIds.value - message.id
             result.fold(
-                onSuccess = { file ->
-                    _silentStatusMessage.value = "Media diunduh lokal (${file.name}) tanpa mengirim centang biru."
+                onSuccess = { savedPath ->
+                    val name = savedPath.substringAfterLast('/').takeIf { !savedPath.startsWith("content://") }
+                    val location = agentBridge.silentInboxRepository.describeDownloadLocation()
+                    _silentStatusMessage.value = if (name != null) {
+                        "Media diunduh ($name) di $location tanpa centang biru."
+                    } else {
+                        "Media berhasil diunduh ke $location tanpa centang biru."
+                    }
                 },
                 onFailure = { err ->
                     _silentStatusMessage.value = err.message ?: "Gagal mengunduh media secara lokal."
                 }
             )
+        }
+    }
+
+    fun startNewSilentChat(phoneOrJid: String, initialMessage: String = "") {
+        viewModelScope.launch {
+            val result = agentBridge.silentInboxRepository.startNewChat(phoneOrJid)
+            result.fold(
+                onSuccess = { meta ->
+                    chatViewMode.value = ChatViewMode.SILENT_INBOX
+                    openSilentChat(meta.chatJid)
+                    SilentInboxWidgetProvider.requestUpdate(getApplication())
+                    val trimmedMsg = initialMessage.trim()
+                    if (trimmedMsg.isNotEmpty()) {
+                        silentReplyInput.value = trimmedMsg
+                        sendSilentReply()
+                    }
+                },
+                onFailure = { err ->
+                    _silentStatusMessage.value = err.message ?: "Gagal memulai chat baru."
+                }
+            )
+        }
+    }
+
+    fun sendSilentMediaFromUri(
+        uri: Uri,
+        mediaType: String,
+        caption: String = "",
+        voiceNote: Boolean = false
+    ) {
+        val chatJid = selectedSilentChatJid.value ?: return
+        if (_isSendingSilentReply.value) return
+
+        viewModelScope.launch {
+            _isSendingSilentReply.value = true
+            _silentStatusMessage.value = null
+            try {
+                val app = getApplication<Application>()
+                val loaded = withContext(Dispatchers.IO) {
+                    val resolver = app.contentResolver
+                    val mime = resolver.getType(uri).orEmpty()
+                    var displayName = ""
+                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) displayName = cursor.getString(idx).orEmpty()
+                        }
+                    }
+                    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("Tidak dapat membaca file yang dipilih.")
+                    Triple(bytes, mime, displayName)
+                }
+                val (bytes, mime, displayName) = loaded
+                val maxSendBytes = 32 * 1024 * 1024
+                if (bytes.size > maxSendBytes) {
+                    _silentStatusMessage.value = "Ukuran file terlalu besar (${bytes.size / (1024 * 1024)} MB). Maksimal 32 MB."
+                    _isSendingSilentReply.value = false
+                    return@launch
+                }
+
+                val sendRes = agentBridge.silentInboxRepository.sendMediaAndRestoreReadReceipts(
+                    chatJid = chatJid,
+                    mediaType = mediaType,
+                    bytes = bytes,
+                    mimeType = mime,
+                    fileName = displayName,
+                    caption = caption,
+                    voiceNote = voiceNote
+                )
+                sendRes.fold(
+                    onSuccess = {
+                        silentReplyInput.value = ""
+                        SilentNotificationHelper.cancelChatNotification(app, chatJid)
+                        SilentInboxWidgetProvider.requestUpdate(app)
+                        _silentStatusMessage.value = "Media terkirim ke WhatsApp."
+                    },
+                    onFailure = { err ->
+                        _silentStatusMessage.value = err.message ?: "Gagal mengirim media ke WhatsApp."
+                    }
+                )
+            } catch (e: Exception) {
+                _silentStatusMessage.value = e.message ?: "Gagal membaca file media."
+            } finally {
+                _isSendingSilentReply.value = false
+            }
         }
     }
 
@@ -606,12 +740,56 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
                     silentReplyInput.value = ""
                     SilentNotificationHelper.cancelChatNotification(getApplication(), chatJid)
                     SilentInboxWidgetProvider.requestUpdate(getApplication())
-                    _silentStatusMessage.value = "Balasan terkirim — status dibaca chat ini kembali normal (centang biru)."
+                    _silentStatusMessage.value = "Pesan terkirim — status dibaca chat ini normal (centang biru)."
                 },
                 onFailure = { err ->
                     _silentStatusMessage.value = err.message ?: "Gagal mengirim balasan ke WhatsApp."
                 }
             )
+        }
+    }
+
+    fun toggleSilentPin(chatJid: String, currentlyPinned: Boolean) {
+        viewModelScope.launch {
+            agentBridge.silentInboxRepository.setChatPinned(chatJid, !currentlyPinned)
+            SilentInboxWidgetProvider.requestUpdate(getApplication())
+        }
+    }
+
+    fun pinSilentChats(chatJids: Set<String>, pinned: Boolean) {
+        if (chatJids.isEmpty()) return
+        viewModelScope.launch {
+            agentBridge.silentInboxRepository.setChatsPinned(chatJids, pinned)
+            SilentInboxWidgetProvider.requestUpdate(getApplication())
+            _silentStatusMessage.value = if (pinned) {
+                "${chatJids.size} chat disematkan di atas."
+            } else {
+                "Sematkan dilepas dari ${chatJids.size} chat."
+            }
+        }
+    }
+
+    fun markSilentChatsReadLocally(chatJids: Set<String>) {
+        if (chatJids.isEmpty()) return
+        viewModelScope.launch {
+            agentBridge.silentInboxRepository.markChatsReadLocally(chatJids.toList())
+            chatJids.forEach { SilentNotificationHelper.cancelChatNotification(getApplication(), it) }
+            SilentInboxWidgetProvider.requestUpdate(getApplication())
+            _silentStatusMessage.value = "${chatJids.size} chat ditandai dibaca lokal (tanpa centang biru)."
+        }
+    }
+
+    fun deleteSilentChats(chatJids: Set<String>) {
+        if (chatJids.isEmpty()) return
+        viewModelScope.launch {
+            agentBridge.silentInboxRepository.deleteChats(chatJids.toList())
+            chatJids.forEach { SilentNotificationHelper.cancelChatNotification(getApplication(), it) }
+            SilentInboxWidgetProvider.requestUpdate(getApplication())
+            if (selectedSilentChatJid.value in chatJids) {
+                selectedSilentChatJid.value = null
+                silentReplyInput.value = ""
+            }
+            _silentStatusMessage.value = "${chatJids.size} riwayat chat lokal dihapus."
         }
     }
 
@@ -681,6 +859,35 @@ class WaGatewayViewModel(application: Application) : AndroidViewModel(applicatio
                 selectedSessionId.value = null
             }
             _sendFeedback.value = "Sesi percakapan berhasil dihapus!"
+        }
+    }
+
+    fun toggleAgentSessionPinned(sessionId: String, currentlyPinned: Boolean) {
+        viewModelScope.launch {
+            agentBridge.sessionRepository.setSessionPinned(sessionId, !currentlyPinned)
+        }
+    }
+
+    fun pinAgentSessions(sessionIds: Set<String>, pinned: Boolean) {
+        if (sessionIds.isEmpty()) return
+        viewModelScope.launch {
+            sessionIds.forEach { agentBridge.sessionRepository.setSessionPinned(it, pinned) }
+            _sendFeedback.value = if (pinned) {
+                "${sessionIds.size} sesi AI disematkan."
+            } else {
+                "Sematkan dilepas dari ${sessionIds.size} sesi AI."
+            }
+        }
+    }
+
+    fun deleteAgentSessions(sessionIds: Set<String>) {
+        if (sessionIds.isEmpty()) return
+        viewModelScope.launch {
+            agentBridge.sessionRepository.deleteSessions(sessionIds.toList())
+            if (selectedSessionId.value in sessionIds) {
+                selectedSessionId.value = null
+            }
+            _sendFeedback.value = "${sessionIds.size} sesi AI dihapus."
         }
     }
 

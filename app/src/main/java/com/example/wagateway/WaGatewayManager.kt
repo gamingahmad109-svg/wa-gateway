@@ -252,7 +252,7 @@ class WaGatewayManager private constructor(context: Context) :
     /**
      * Sends a picture. caption may be empty. Returns the WhatsApp message ID.
      */
-    suspend fun sendImage(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> =
+    override suspend fun sendImage(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> =
         withContext(Dispatchers.IO) {
             try {
                 val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
@@ -269,7 +269,7 @@ class WaGatewayManager private constructor(context: Context) :
         }
 
     /** Sends a document file. Returns the WhatsApp message ID. */
-    suspend fun sendDocument(target: String, data: ByteArray, mimetype: String, filename: String): Result<String> =
+    override suspend fun sendDocument(target: String, data: ByteArray, mimetype: String, filename: String): Result<String> =
         withContext(Dispatchers.IO) {
             try {
                 val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
@@ -286,7 +286,7 @@ class WaGatewayManager private constructor(context: Context) :
         }
 
     /** Sends an audio clip (voice note when voiceNote = true). Returns the message ID. */
-    suspend fun sendAudio(target: String, data: ByteArray, mimetype: String, voiceNote: Boolean): Result<String> =
+    override suspend fun sendAudio(target: String, data: ByteArray, mimetype: String, voiceNote: Boolean): Result<String> =
         withContext(Dispatchers.IO) {
             try {
                 val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
@@ -298,6 +298,23 @@ class WaGatewayManager private constructor(context: Context) :
                 Result.success(messageId)
             } catch (e: Throwable) {
                 addLog("Failed to send audio: ${e.message}")
+                Result.failure(e)
+            }
+        }
+
+    /** Sends a video clip. caption may be empty. Returns the message ID. */
+    override suspend fun sendVideo(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> =
+        withContext(Dispatchers.IO) {
+            try {
+                val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
+                if (!c.isConnected) {
+                    return@withContext Result.failure(IllegalStateException("Gateway is not connected to WhatsApp"))
+                }
+                val messageId = c.sendVideo(target, data, mimetype, caption)
+                addLog("Video sent to $target (${data.size} B)")
+                Result.success(messageId)
+            } catch (e: Throwable) {
+                addLog("Failed to send video: ${e.message}")
                 Result.failure(e)
             }
         }
@@ -315,6 +332,22 @@ class WaGatewayManager private constructor(context: Context) :
             Result.failure(e)
         }
     }
+
+    /**
+     * Streams and decrypts a received media payload directly to [destFile] to avoid
+     * copying large buffers across the JNI boundary.
+     */
+    override suspend fun downloadMediaToFile(payload: ByteArray, destFile: File): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            try {
+                val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
+                c.downloadMediaToFile(payload, destFile.absolutePath)
+                Result.success(Unit)
+            } catch (e: Throwable) {
+                addLog("Failed to stream media to file: ${e.message}")
+                Result.failure(e)
+            }
+        }
 
     /**
      * Resolves a human-readable contact name (saved WhatsApp name or PushName) or group subject
@@ -472,6 +505,9 @@ class WaGatewayManager private constructor(context: Context) :
         messageId: String,
         timestamp: Long
     ) {
+        if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(sender)) {
+            return
+        }
         scope.launch {
             val msg = WaMessage(
                 id = messageId.ifBlank { UUID.randomUUID().toString() },
@@ -512,6 +548,9 @@ class WaGatewayManager private constructor(context: Context) :
         timestamp: Long,
         payload: ByteArray
     ) {
+        if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(sender)) {
+            return
+        }
         scope.launch {
             val media = WaMediaMessage(
                 sender = sender,

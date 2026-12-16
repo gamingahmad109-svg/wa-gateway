@@ -23,10 +23,10 @@ interface AgentSessionDao {
     @Query("SELECT * FROM agent_sessions WHERE sessionId = :sessionId LIMIT 1")
     suspend fun findById(sessionId: String): AgentSessionEntity?
 
-    @Query("SELECT * FROM agent_sessions ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM agent_sessions ORDER BY isPinned DESC, pinnedAt DESC, updatedAt DESC")
     fun getAllSessionsFlow(): Flow<List<AgentSessionEntity>>
 
-    @Query("SELECT * FROM agent_sessions ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM agent_sessions ORDER BY isPinned DESC, pinnedAt DESC, updatedAt DESC")
     suspend fun getAllSessions(): List<AgentSessionEntity>
 
     @Query("UPDATE agent_sessions SET updatedAt = :updatedAt, lastMessagePreview = :preview, messageCount = messageCount + 1 WHERE sessionId = :sessionId")
@@ -35,8 +35,14 @@ interface AgentSessionDao {
     @Query("UPDATE agent_sessions SET messageCount = :count WHERE sessionId = :sessionId")
     suspend fun updateMessageCount(sessionId: String, count: Int)
 
+    @Query("UPDATE agent_sessions SET isPinned = :pinned, pinnedAt = :pinnedAt WHERE sessionId = :sessionId")
+    suspend fun setPinned(sessionId: String, pinned: Boolean, pinnedAt: Long)
+
     @Query("DELETE FROM agent_sessions WHERE sessionId = :sessionId")
     suspend fun deleteSessionById(sessionId: String)
+
+    @Query("DELETE FROM agent_sessions WHERE sessionId IN (:sessionIds)")
+    suspend fun deleteSessionsByIds(sessionIds: List<String>)
 
     @Query("DELETE FROM agent_sessions")
     suspend fun clearAllSessions()

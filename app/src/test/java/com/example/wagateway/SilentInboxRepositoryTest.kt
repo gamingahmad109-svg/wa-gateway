@@ -1,7 +1,12 @@
 package com.example.wagateway
 
+import com.example.agent.storage.dao.SilentChatMetaDao
 import com.example.agent.storage.dao.SilentMessageDao
+import com.example.agent.storage.entity.SilentChatMetaEntity
 import com.example.agent.storage.entity.SilentMessageEntity
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -9,10 +14,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 
 class SilentInboxRepositoryTest {
 
@@ -48,6 +55,13 @@ class SilentInboxRepositoryTest {
             }
         }
 
+        override suspend fun markChatsReadLocally(chatJids: List<String>) {
+            val targetSet = chatJids.toSet()
+            rows.value = rows.value.map {
+                if (it.chatJid in targetSet) it.copy(isReadLocally = true) else it
+            }
+        }
+
         override suspend fun markAllReadLocally() {
             rows.value = rows.value.map {
                 if (!it.isReadLocally) it.copy(isReadLocally = true) else it
@@ -73,8 +87,50 @@ class SilentInboxRepositoryTest {
             rows.value = rows.value.filterNot { it.chatJid == chatJid }
         }
 
+        override suspend fun deleteChats(chatJids: List<String>) {
+            val targetSet = chatJids.toSet()
+            rows.value = rows.value.filterNot { it.chatJid in targetSet }
+        }
+
+        override suspend fun deleteSystemNoiseChats() {
+            rows.value = rows.value.filterNot { SilentInboxLogic.isIgnoredSystemJid(it.chatJid) }
+        }
+
         override suspend fun clearAll() {
             rows.value = emptyList()
+        }
+    }
+
+    private class FakeSilentChatMetaDao : SilentChatMetaDao {
+        private val rows = MutableStateFlow<Map<String, SilentChatMetaEntity>>(emptyMap())
+
+        override suspend fun upsert(meta: SilentChatMetaEntity) {
+            rows.value = rows.value + (meta.chatJid to meta)
+        }
+
+        override fun getAllFlow(): Flow<List<SilentChatMetaEntity>> =
+            rows.map { it.values.toList() }
+
+        override suspend fun getAll(): List<SilentChatMetaEntity> =
+            rows.value.values.toList()
+
+        override suspend fun getByChatJid(chatJid: String): SilentChatMetaEntity? =
+            rows.value[chatJid]
+
+        override suspend fun deleteByChatJid(chatJid: String) {
+            rows.value = rows.value - chatJid
+        }
+
+        override suspend fun deleteByChatJids(chatJids: List<String>) {
+            rows.value = rows.value - chatJids.toSet()
+        }
+
+        override suspend fun deleteSystemNoiseChats() {
+            rows.value = rows.value.filterKeys { !SilentInboxLogic.isIgnoredSystemJid(it) }
+        }
+
+        override suspend fun clearAll() {
+            rows.value = emptyMap()
         }
     }
 
@@ -82,10 +138,13 @@ class SilentInboxRepositoryTest {
         override var isGatewayConnected: Boolean = true,
         val displayNames: MutableMap<String, String> = mutableMapOf(),
         val phoneNumbers: MutableMap<String, String> = mutableMapOf(),
-        val bios: MutableMap<String, String> = mutableMapOf()
+        val bios: MutableMap<String, String> = mutableMapOf(),
+        val simulatedDownloadDelayMs: Long = 0L
     ) : SilentGatewayOperations {
         val markedRead = mutableListOf<Triple<String, String, String>>()
         val sentTexts = mutableListOf<Pair<String, String>>()
+        val sentMediaCalls = mutableListOf<String>()
+        val downloadToFileCount = AtomicInteger(0)
 
         override suspend fun markReadExplicit(
             chat: String,
@@ -101,8 +160,36 @@ class SilentInboxRepositoryTest {
             return Result.success("out_${sentTexts.size}")
         }
 
+        override suspend fun sendImage(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> {
+            sentMediaCalls.add("image:$target:$mimetype:$caption:${data.size}")
+            return Result.success("out_img_${sentMediaCalls.size}")
+        }
+
+        override suspend fun sendVideo(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> {
+            sentMediaCalls.add("video:$target:$mimetype:$caption:${data.size}")
+            return Result.success("out_vid_${sentMediaCalls.size}")
+        }
+
+        override suspend fun sendAudio(target: String, data: ByteArray, mimetype: String, voiceNote: Boolean): Result<String> {
+            sentMediaCalls.add("audio:$target:$mimetype:ptt=$voiceNote:${data.size}")
+            return Result.success("out_aud_${sentMediaCalls.size}")
+        }
+
+        override suspend fun sendDocument(target: String, data: ByteArray, mimetype: String, filename: String): Result<String> {
+            sentMediaCalls.add("doc:$target:$mimetype:$filename:${data.size}")
+            return Result.success("out_doc_${sentMediaCalls.size}")
+        }
+
         override suspend fun downloadMedia(payload: ByteArray): Result<ByteArray> =
             Result.success(payload)
+
+        override suspend fun downloadMediaToFile(payload: ByteArray, destFile: File): Result<Unit> {
+            downloadToFileCount.incrementAndGet()
+            if (simulatedDownloadDelayMs > 0L) delay(simulatedDownloadDelayMs)
+            destFile.parentFile?.mkdirs()
+            destFile.writeBytes(payload)
+            return Result.success(Unit)
+        }
 
         override suspend fun resolveDisplayName(jid: String): String =
             displayNames[jid].orEmpty()
@@ -232,7 +319,7 @@ class SilentInboxRepositoryTest {
 
         val fileResult = repo.downloadMediaLocally(saved)
         assertTrue(fileResult.isSuccess)
-        val file: File = fileResult.getOrThrow()
+        val file = File(fileResult.getOrThrow())
         assertTrue(file.exists())
         assertEquals(4L, file.length())
         assertEquals(0, gateway.markedRead.size)
@@ -439,5 +526,227 @@ class SilentInboxRepositoryTest {
         assertEquals(notifId1, SilentNotificationHelper.notificationIdForChat(chat1))
 
         tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun statusStoriesAndChannelsAreBlockedAndCleanedUp() = runTest {
+        val dao = FakeSilentMessageDao()
+        val metaDao = FakeSilentChatMetaDao()
+        val gateway = FakeSilentGatewayOps(isGatewayConnected = true)
+        val tempDir = Files.createTempDirectory("silent_noise_filter_test").toFile()
+
+        assertTrue(SilentInboxLogic.isIgnoredSystemJid("status@broadcast"))
+        assertTrue(SilentInboxLogic.isIgnoredSystemJid("12345@broadcast"))
+        assertTrue(SilentInboxLogic.isIgnoredSystemJid("120363999111222@newsletter"))
+        assertFalse(SilentInboxLogic.isIgnoredSystemJid("120363999111222@g.us"))
+        assertFalse(SilentInboxLogic.isIgnoredSystemJid("628123456789@s.whatsapp.net"))
+
+        // Pre-seed legacy Status & Channel rows from older DB versions
+        dao.insert(
+            SilentMessageEntity(
+                id = "legacy_status",
+                chatJid = "status@broadcast",
+                senderJid = "628111111@s.whatsapp.net",
+                isGroup = true,
+                whatsappMessageId = "st1",
+                content = "Story status",
+                timestamp = 1_700_000_100_000L
+            )
+        )
+        dao.insert(
+            SilentMessageEntity(
+                id = "legacy_channel",
+                chatJid = "120363888777@newsletter",
+                senderJid = "120363888777@newsletter",
+                isGroup = false,
+                whatsappMessageId = "ch1",
+                content = "Channel post",
+                timestamp = 1_700_000_200_000L
+            )
+        )
+        metaDao.upsert(SilentChatMetaEntity(chatJid = "status@broadcast", customTitle = "Grup status", isGroup = true))
+        metaDao.upsert(SilentChatMetaEntity(chatJid = "120363888777@newsletter", customTitle = "Channel Berita"))
+
+        val repo = SilentInboxRepository(dao, gateway, tempDir, metaDao = metaDao)
+
+        // buildSummaries already hides Status & Channels even before cleanup
+        assertTrue(repo.conversationsFlow.first().isEmpty())
+
+        // cleanupSystemNoiseChats purges legacy rows from DB
+        repo.cleanupSystemNoiseChats()
+        assertTrue(dao.getRecentMessages().isEmpty())
+        assertTrue(metaDao.getAll().isEmpty())
+
+        // Incoming status / channel messages are rejected
+        val statusThrown = runCatching {
+            repo.recordIncomingText("62811@s.whatsapp.net", "status@broadcast", true, "Story", "m1", 1_700_000_300L, false)
+        }.isFailure
+        val channelThrown = runCatching {
+            repo.recordIncomingText("120363@newsletter", "120363@newsletter", false, "News", "m2", 1_700_000_400L, false)
+        }.isFailure
+        assertTrue(statusThrown)
+        assertTrue(channelThrown)
+
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun startNewChatNormalizesPhoneAndAllowsInitiatingConversation() = runTest {
+        val dao = FakeSilentMessageDao()
+        val metaDao = FakeSilentChatMetaDao()
+        val gateway = FakeSilentGatewayOps(
+            isGatewayConnected = true,
+            displayNames = mutableMapOf("6281234567890@s.whatsapp.net" to "Dewi Lestari"),
+            bios = mutableMapOf("6281234567890@s.whatsapp.net" to "Online terus")
+        )
+        val tempDir = Files.createTempDirectory("silent_start_chat_test").toFile()
+        val repo = SilentInboxRepository(dao, gateway, tempDir, metaDao = metaDao)
+
+        assertEquals("6281234567890@s.whatsapp.net", SilentInboxLogic.normalizeTargetJid("0812-3456-7890"))
+        assertEquals("6281234567890@s.whatsapp.net", SilentInboxLogic.normalizeTargetJid("+62 812 3456 7890"))
+        assertNull(SilentInboxLogic.normalizeTargetJid("status@broadcast"))
+        assertNull(SilentInboxLogic.normalizeTargetJid("120363@newsletter"))
+        assertNull(SilentInboxLogic.normalizeTargetJid("123"))
+
+        val meta = repo.startNewChat("0812-3456-7890").getOrThrow()
+        assertEquals("6281234567890@s.whatsapp.net", meta.chatJid)
+        assertEquals("Dewi Lestari", meta.customTitle)
+        assertEquals("+62 812-3456-7890", meta.chatPhone)
+        assertEquals("Online terus", meta.chatBio)
+
+        val summaries = repo.conversationsFlow.first()
+        assertEquals(1, summaries.size)
+        assertEquals("Dewi Lestari", summaries[0].displayTitle)
+        assertEquals(0, summaries[0].totalMessages)
+
+        // User sends proactive first message
+        assertTrue(repo.replyAndRestoreReadReceipts(meta.chatJid, "Halo Dewi!").isSuccess)
+        assertEquals(listOf(meta.chatJid to "Halo Dewi!"), gateway.sentTexts)
+
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun pinningAndBatchSelectionKeepPinnedOnTopAndRespectSilentPrivacy() = runTest {
+        val dao = FakeSilentMessageDao()
+        val metaDao = FakeSilentChatMetaDao()
+        val gateway = FakeSilentGatewayOps(isGatewayConnected = true)
+        val tempDir = Files.createTempDirectory("silent_pin_test").toFile()
+        val repo = SilentInboxRepository(dao, gateway, tempDir, metaDao = metaDao)
+
+        val oldChat = "628111111111@s.whatsapp.net"
+        val newChat = "628222222222@s.whatsapp.net"
+        val thirdChat = "628333333333@s.whatsapp.net"
+
+        repo.recordIncomingText(oldChat, oldChat, false, "Pesan lama", "m1", 1_700_000_100L, false)
+        repo.recordIncomingText(newChat, newChat, false, "Pesan baru", "m2", 1_700_000_500L, false)
+        repo.recordIncomingText(thirdChat, thirdChat, false, "Pesan ketiga", "m3", 1_700_000_300L, false)
+
+        // Initially newest is first
+        assertEquals(listOf(newChat, thirdChat, oldChat), repo.conversationsFlow.first().map { it.chatJid })
+
+        // Pin oldChat -> moves to top even though its message is older
+        repo.setChatPinned(oldChat, true)
+        assertEquals(listOf(oldChat, newChat, thirdChat), repo.conversationsFlow.first().map { it.chatJid })
+        assertTrue(repo.conversationsFlow.first().first().isPinned)
+
+        // Multi-select mark read locally keeps blue ticks withheld
+        repo.markChatsReadLocally(listOf(oldChat, newChat))
+        assertEquals(0, gateway.markedRead.size)
+        val afterRead = repo.conversationsFlow.first().associateBy { it.chatJid }
+        assertEquals(0, afterRead.getValue(oldChat).localUnreadCount)
+        assertEquals(0, afterRead.getValue(newChat).localUnreadCount)
+        assertEquals(1, afterRead.getValue(thirdChat).localUnreadCount)
+
+        // Multi-select batch delete
+        repo.deleteChats(listOf(newChat, thirdChat))
+        assertEquals(listOf(oldChat), repo.conversationsFlow.first().map { it.chatJid })
+
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun mediaDownloadPersistsAcrossRestartDeduplicatesAndSendsMediaWithReadReceipts() = runTest {
+        val dao = FakeSilentMessageDao()
+        val metaDao = FakeSilentChatMetaDao()
+        val gateway = FakeSilentGatewayOps(isGatewayConnected = true, simulatedDownloadDelayMs = 40L)
+        val rootDir = Files.createTempDirectory("silent_restart_send_test").toFile()
+        val mediaDir = File(rootDir, "silent_media").apply { mkdirs() }
+        val payloadDir = File(rootDir, "silent_pending_payloads")
+
+        val repo1 = SilentInboxRepository(
+            dao = dao,
+            gatewayOps = gateway,
+            mediaDir = mediaDir,
+            metaDao = metaDao,
+            pendingPayloadDir = payloadDir
+        )
+
+        val chat = "628777888999@s.whatsapp.net"
+        val videoMedia = WaMediaMessage(
+            sender = chat,
+            chat = chat,
+            isGroup = false,
+            mediaType = SilentMessageEntity.MEDIA_TYPE_VIDEO,
+            mimetype = "video/mp4",
+            caption = "Video demo",
+            filename = "demo.mp4",
+            messageId = "wa_vid_1",
+            timestamp = 1_700_000_600L,
+            payload = byteArrayOf(10, 20, 30, 40, 50)
+        )
+        val recorded = repo1.recordIncomingMedia(videoMedia, readReceiptSent = false)
+
+        // Simulate app restart by creating a new repository with empty in-memory maps pointing to the same disk dirs
+        val repo2 = SilentInboxRepository(
+            dao = dao,
+            gatewayOps = gateway,
+            mediaDir = mediaDir,
+            metaDao = metaDao,
+            pendingPayloadDir = payloadDir
+        )
+        assertTrue(repo2.hasDownloadablePayload(recorded.id))
+
+        // Concurrent downloads of the same media deduplicate into a single Go downloadToFile call
+        val results = listOf(
+            async { repo2.downloadMediaLocally(recorded) },
+            async { repo2.downloadMediaLocally(recorded) }
+        ).awaitAll()
+        assertTrue(results.all { it.isSuccess })
+        assertEquals(1, gateway.downloadToFileCount.get())
+        assertEquals(0, gateway.markedRead.size)
+
+        // Send Foto, Video, Audio (PTT), and Document -> saves localMediaPath and flushes withheld read receipts
+        val sentPhoto = repo2.sendMediaAndRestoreReadReceipts(
+            chatJid = chat,
+            mediaType = SilentMessageEntity.MEDIA_TYPE_IMAGE,
+            bytes = byteArrayOf(1, 2, 3),
+            mimeType = "image/jpeg",
+            fileName = "foto.jpg",
+            caption = "Ini fotonya"
+        ).getOrThrow()
+        assertTrue(File(sentPhoto.localMediaPath).exists())
+        assertEquals(listOf(Triple(chat, chat, "wa_vid_1")), gateway.markedRead)
+
+        repo2.sendMediaAndRestoreReadReceipts(
+            chatJid = chat,
+            mediaType = SilentMessageEntity.MEDIA_TYPE_VIDEO,
+            bytes = byteArrayOf(4, 5, 6),
+            mimeType = "video/mp4",
+            fileName = "klip.mp4"
+        ).getOrThrow()
+        repo2.sendMediaAndRestoreReadReceipts(
+            chatJid = chat,
+            mediaType = SilentMessageEntity.MEDIA_TYPE_AUDIO,
+            bytes = byteArrayOf(7, 8, 9),
+            mimeType = "audio/ogg",
+            fileName = "voice.ogg",
+            voiceNote = true
+        ).getOrThrow()
+
+        assertEquals(3, gateway.sentMediaCalls.size)
+        assertTrue(gateway.sentMediaCalls[2].contains("ptt=true"))
+
+        rootDir.deleteRecursively()
     }
 }

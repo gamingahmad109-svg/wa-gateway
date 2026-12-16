@@ -61,8 +61,18 @@ class Client(
         return "audio_" + UUID.randomUUID().toString()
     }
 
+    fun sendVideo(target: String, data: ByteArray, mimetype: String, caption: String): String {
+        return "video_" + UUID.randomUUID().toString()
+    }
+
     fun downloadMedia(payload: ByteArray): ByteArray {
         return payload
+    }
+
+    fun downloadMediaToFile(payload: ByteArray, destPath: String) {
+        val outFile = java.io.File(destPath)
+        outFile.parentFile?.mkdirs()
+        outFile.writeBytes(payload)
     }
 
     fun markRead(chat: String, sender: String, messageId: String) {

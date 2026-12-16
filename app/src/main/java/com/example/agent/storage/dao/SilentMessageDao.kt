@@ -38,6 +38,9 @@ interface SilentMessageDao {
     @Query("UPDATE silent_messages SET isReadLocally = 1 WHERE chatJid = :chatJid AND isReadLocally = 0")
     suspend fun markChatReadLocally(chatJid: String)
 
+    @Query("UPDATE silent_messages SET isReadLocally = 1 WHERE chatJid IN (:chatJids) AND isReadLocally = 0")
+    suspend fun markChatsReadLocally(chatJids: List<String>)
+
     @Query("UPDATE silent_messages SET isReadLocally = 1 WHERE isReadLocally = 0")
     suspend fun markAllReadLocally()
 
@@ -52,6 +55,12 @@ interface SilentMessageDao {
 
     @Query("DELETE FROM silent_messages WHERE chatJid = :chatJid")
     suspend fun deleteChat(chatJid: String)
+
+    @Query("DELETE FROM silent_messages WHERE chatJid IN (:chatJids)")
+    suspend fun deleteChats(chatJids: List<String>)
+
+    @Query("DELETE FROM silent_messages WHERE LOWER(chatJid) LIKE '%@broadcast' OR LOWER(chatJid) LIKE '%@newsletter'")
+    suspend fun deleteSystemNoiseChats()
 
     @Query("DELETE FROM silent_messages")
     suspend fun clearAll()

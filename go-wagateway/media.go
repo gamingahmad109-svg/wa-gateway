@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -251,4 +253,64 @@ func (c *Client) DownloadMedia(mediaMessageProto []byte) ([]byte, error) {
 	default:
 		return nil, errors.New("no downloadable media found in payload")
 	}
+}
+
+// DownloadMediaToFile streams and decrypts the attachment directly into destPath,
+// avoiding extra in-memory byte-slice copies across the gomobile JNI boundary.
+func (c *Client) DownloadMediaToFile(mediaMessageProto []byte, destPath string) error {
+	cli := c.cli
+	if cli == nil {
+		return errors.New("client not initialized")
+	}
+	if len(mediaMessageProto) == 0 {
+		return errors.New("media payload cannot be empty")
+	}
+	if strings.TrimSpace(destPath) == "" {
+		return errors.New("destination path cannot be empty")
+	}
+
+	var msg waE2E.Message
+	if err := proto.Unmarshal(mediaMessageProto, &msg); err != nil {
+		return fmt.Errorf("invalid media payload: %w", err)
+	}
+
+	var downloadable whatsmeow.DownloadableMessage
+	switch {
+	case msg.GetImageMessage() != nil:
+		downloadable = msg.GetImageMessage()
+	case msg.GetAudioMessage() != nil:
+		downloadable = msg.GetAudioMessage()
+	case msg.GetVideoMessage() != nil:
+		downloadable = msg.GetVideoMessage()
+	case msg.GetDocumentMessage() != nil:
+		downloadable = msg.GetDocumentMessage()
+	default:
+		return errors.New("no downloadable media found in payload")
+	}
+
+	if dir := filepath.Dir(destPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("failed to create output directory: %w", err)
+		}
+	}
+
+	outFile, err := os.Create(destPath)
+	if err != nil {
+		return fmt.Errorf("failed to create output file: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	dlErr := cli.DownloadToFile(ctx, downloadable, outFile)
+	closeErr := outFile.Close()
+	if dlErr != nil {
+		_ = os.Remove(destPath)
+		return dlErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(destPath)
+		return closeErr
+	}
+	return nil
 }

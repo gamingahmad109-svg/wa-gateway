@@ -1,10 +1,15 @@
 package com.example.wagateway
 
+import com.example.agent.storage.dao.SilentChatMetaDao
 import com.example.agent.storage.dao.SilentMessageDao
+import com.example.agent.storage.entity.SilentChatMetaEntity
 import com.example.agent.storage.entity.SilentMessageEntity
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
@@ -32,7 +37,9 @@ data class SilentConversationSummary(
     val localUnreadCount: Int,
     /** Number of incoming messages whose WhatsApp read receipt (blue tick) is still withheld. */
     val pendingReceiptCount: Int,
-    val totalMessages: Int
+    val totalMessages: Int,
+    val isPinned: Boolean = false,
+    val pinnedAt: Long = 0L
 )
 
 /** Resolved display title, optional international phone subtitle, and WhatsApp Bio/About for a conversation. */
@@ -51,17 +58,78 @@ interface SilentGatewayOperations {
     val isGatewayConnected: Boolean
     suspend fun markReadExplicit(chat: String, sender: String, messageId: String): Result<Unit>
     suspend fun sendText(target: String, text: String): Result<String>
+    suspend fun sendImage(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> =
+        Result.failure(UnsupportedOperationException("sendImage not implemented"))
+    suspend fun sendVideo(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> =
+        Result.failure(UnsupportedOperationException("sendVideo not implemented"))
+    suspend fun sendAudio(target: String, data: ByteArray, mimetype: String, voiceNote: Boolean): Result<String> =
+        Result.failure(UnsupportedOperationException("sendAudio not implemented"))
+    suspend fun sendDocument(target: String, data: ByteArray, mimetype: String, filename: String): Result<String> =
+        Result.failure(UnsupportedOperationException("sendDocument not implemented"))
     suspend fun downloadMedia(payload: ByteArray): Result<ByteArray>
+    suspend fun downloadMediaToFile(payload: ByteArray, destFile: File): Result<Unit> =
+        downloadMedia(payload).map { bytes ->
+            destFile.parentFile?.mkdirs()
+            destFile.writeBytes(bytes)
+        }
     suspend fun resolveDisplayName(jid: String): String = ""
     suspend fun resolvePhoneNumber(jid: String): String = ""
     suspend fun resolveBio(jid: String): String = ""
 }
 
 /**
- * Pure functions for Silent Inbox aggregation, filtering, formatting, and timestamp handling.
+ * Pure functions for Silent Inbox aggregation, filtering, formatting, normalization, and timestamp handling.
  * Decoupled from Room and Android UI so every edge case is verified by fast JVM unit tests.
  */
 object SilentInboxLogic {
+
+    /**
+     * WhatsApp Status/Stories (`status@broadcast`), broadcast system lists (`@broadcast`),
+     * and WhatsApp Channels (`@newsletter`) are excluded from Silent Inbox chat sessions.
+     */
+    fun isIgnoredSystemJid(jid: String): Boolean {
+        val lower = jid.trim().lowercase()
+        if (lower.isEmpty()) return false
+        return lower == "status@broadcast" ||
+            lower.endsWith("@broadcast") ||
+            lower.endsWith("@newsletter")
+    }
+
+    /**
+     * Normalizes a user-supplied phone number ("0812-3456-789", "+62 812...", "62812...")
+     * or JID ("62812...@s.whatsapp.net", "120363...@g.us") into a valid WhatsApp JID.
+     * Leading Indonesian '0' (e.g. 08...) is normalized to '62...'.
+     * Returns null when the input cannot form a valid chat target.
+     */
+    fun normalizeTargetJid(rawInput: String): String? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty() || isIgnoredSystemJid(trimmed)) return null
+
+        if (trimmed.contains('@')) {
+            val lower = trimmed.lowercase()
+            val userPart = trimmed.substringBefore('@').substringBefore(':').trim()
+            val server = lower.substringAfter('@').trim()
+            if (userPart.isEmpty() || server.isEmpty()) return null
+            return when (server) {
+                "s.whatsapp.net" -> {
+                    val digits = userPart.filter { it.isDigit() }
+                    if (digits.length !in 7..15) null else "$digits@s.whatsapp.net"
+                }
+                "g.us", "lid" -> "$userPart@$server"
+                else -> null
+            }
+        }
+
+        val digits = trimmed.filter { it.isDigit() }
+        if (digits.length !in 7..15) return null
+        val international = if (digits.startsWith("0")) {
+            "62" + digits.substring(1)
+        } else {
+            digits
+        }
+        if (international.length !in 7..15) return null
+        return "$international@s.whatsapp.net"
+    }
 
     /**
      * whatsmeow delivers timestamps in Unix seconds, while System.currentTimeMillis() uses ms.
@@ -80,8 +148,7 @@ object SilentInboxLogic {
      * standard "@s.whatsapp.net" JID) into a clean human-readable international format
      * (e.g. "+62 812-3456-789").
      *
-     * Explicitly refuses to format "@lid" or "@g.us" identifiers so opaque WhatsApp LIDs
-     * are never misrepresented as fake phone numbers.
+     * Explicitly refuses to format "@lid", "@g.us", "@broadcast", or "@newsletter" identifiers.
      */
     fun formatInternationalPhone(raw: String): String {
         val trimmed = raw.trim()
@@ -97,10 +164,8 @@ object SilentInboxLogic {
             trimmed
         }
         val digits = candidate.filter { it.isDigit() }
-        // E.164 international phone numbers contain between 7 and 15 digits
         if (digits.length !in 7..15) return ""
 
-        // Clean readable grouping for Indonesian numbers (+62 812-3456-7890)
         if (digits.startsWith("62") && digits.length in 10..15) {
             val national = digits.substring(2)
             val part1 = national.take(3)
@@ -135,7 +200,7 @@ object SilentInboxLogic {
         val trimmed = jid.trim()
         if (trimmed.isEmpty()) return if (isGroup) "Grup WhatsApp" else "Kontak Tidak Dikenal"
         val userPart = trimmed.substringBefore('@').substringBefore(':')
-        if (isGroup || trimmed.endsWith("@g.us")) {
+        if ((isGroup || trimmed.endsWith("@g.us")) && !isIgnoredSystemJid(trimmed)) {
             return "Grup ${userPart.ifBlank { trimmed }}"
         }
 
@@ -151,16 +216,18 @@ object SilentInboxLogic {
 
     /**
      * Resolves the best display title and secondary international phone subtitle for a conversation
-     * using all persisted messages in that thread (prefers the newest non-blank name/phone).
+     * using persisted messages and optional [meta] (prefers the newest non-blank name/phone).
      */
     fun resolveConversationIdentity(
         chatJid: String,
         isGroup: Boolean,
-        messages: List<SilentMessageEntity>
+        messages: List<SilentMessageEntity>,
+        meta: SilentChatMetaEntity? = null
     ): SilentConversationIdentity {
         val orderedNewestFirst = messages.sortedByDescending { it.timestamp }
         val bestName = orderedNewestFirst
             .firstOrNull { it.chatName.isNotBlank() }?.chatName?.trim()
+            ?: meta?.customTitle?.trim()?.takeIf { it.isNotEmpty() }
             ?: if (!isGroup) {
                 orderedNewestFirst
                     .firstOrNull { !it.isOutgoing && it.senderName.isNotBlank() }
@@ -171,9 +238,10 @@ object SilentInboxLogic {
             }
 
         val bestBio = orderedNewestFirst
-            .firstOrNull { it.chatBio.isNotBlank() }?.chatBio?.trim().orEmpty()
+            .firstOrNull { it.chatBio.isNotBlank() }?.chatBio?.trim()
+            ?: meta?.chatBio?.trim().orEmpty()
 
-        if (isGroup || chatJid.endsWith("@g.us")) {
+        if ((isGroup || chatJid.endsWith("@g.us")) && !isIgnoredSystemJid(chatJid)) {
             val title = formatDisplayName(chatJid, isGroup = true, contactName = bestName)
             return SilentConversationIdentity(displayTitle = title, displayPhone = "", displayBio = bestBio)
         }
@@ -182,6 +250,7 @@ object SilentInboxLogic {
             .firstOrNull { it.chatPhone.isNotBlank() }?.chatPhone
             ?: orderedNewestFirst
                 .firstOrNull { !it.isOutgoing && it.senderPhone.isNotBlank() }?.senderPhone
+            ?: meta?.chatPhone?.takeIf { it.isNotBlank() }
             ?: chatJid
         val formattedPhone = formatInternationalPhone(rawBestPhone)
             .ifBlank { formatInternationalPhone(chatJid) }
@@ -242,33 +311,75 @@ object SilentInboxLogic {
         return "$prefix$body"
     }
 
-    /** Groups flat message rows into conversation summaries sorted newest-first. */
-    fun buildSummaries(messages: List<SilentMessageEntity>): List<SilentConversationSummary> {
-        if (messages.isEmpty()) return emptyList()
-        return messages
+    /**
+     * Groups flat message rows and initiated chat metadata into conversation summaries.
+     * Excludes WhatsApp Status (`@broadcast`) and Channels (`@newsletter`) and keeps pinned chats on top.
+     */
+    fun buildSummaries(
+        messages: List<SilentMessageEntity>,
+        chatMetaList: List<SilentChatMetaEntity> = emptyList()
+    ): List<SilentConversationSummary> {
+        val metaByJid = chatMetaList
+            .filterNot { isIgnoredSystemJid(it.chatJid) }
+            .associateBy { it.chatJid }
+
+        val grouped = messages
+            .filterNot { isIgnoredSystemJid(it.chatJid) }
             .groupBy { it.chatJid }
-            .map { (chatJid, chatMessages) ->
-                val latest = chatMessages.maxBy { it.timestamp }
-                val isGroup = chatMessages.any { it.isGroup } || chatJid.endsWith("@g.us")
-                val identity = resolveConversationIdentity(chatJid, isGroup, chatMessages)
-                val localUnread = chatMessages.count { !it.isOutgoing && !it.isReadLocally }
-                val pendingReceipts = chatMessages.count {
-                    !it.isOutgoing && !it.readReceiptSent && it.whatsappMessageId.isNotBlank()
+
+        val allJids = (grouped.keys + metaByJid.keys).distinct()
+        if (allJids.isEmpty()) return emptyList()
+
+        return allJids
+            .map { chatJid ->
+                val chatMessages = grouped[chatJid].orEmpty()
+                val meta = metaByJid[chatJid]
+                val isGroup = (chatMessages.any { it.isGroup } || meta?.isGroup == true || chatJid.endsWith("@g.us")) &&
+                    !isIgnoredSystemJid(chatJid)
+                val identity = resolveConversationIdentity(chatJid, isGroup, chatMessages, meta)
+
+                if (chatMessages.isEmpty()) {
+                    SilentConversationSummary(
+                        chatJid = chatJid,
+                        displayTitle = identity.displayTitle,
+                        displayPhone = identity.displayPhone,
+                        displayBio = identity.displayBio,
+                        isGroup = isGroup,
+                        lastMessagePreview = "Belum ada pesan — ketuk untuk mulai chat",
+                        lastTimestamp = meta?.createdAt ?: 0L,
+                        localUnreadCount = 0,
+                        pendingReceiptCount = 0,
+                        totalMessages = 0,
+                        isPinned = meta?.isPinned == true,
+                        pinnedAt = meta?.pinnedAt ?: 0L
+                    )
+                } else {
+                    val latest = chatMessages.maxBy { it.timestamp }
+                    val localUnread = chatMessages.count { !it.isOutgoing && !it.isReadLocally }
+                    val pendingReceipts = chatMessages.count {
+                        !it.isOutgoing && !it.readReceiptSent && it.whatsappMessageId.isNotBlank()
+                    }
+                    SilentConversationSummary(
+                        chatJid = chatJid,
+                        displayTitle = identity.displayTitle,
+                        displayPhone = identity.displayPhone,
+                        displayBio = identity.displayBio,
+                        isGroup = isGroup,
+                        lastMessagePreview = formatMessagePreview(latest),
+                        lastTimestamp = latest.timestamp,
+                        localUnreadCount = localUnread,
+                        pendingReceiptCount = pendingReceipts,
+                        totalMessages = chatMessages.size,
+                        isPinned = meta?.isPinned == true,
+                        pinnedAt = meta?.pinnedAt ?: 0L
+                    )
                 }
-                SilentConversationSummary(
-                    chatJid = chatJid,
-                    displayTitle = identity.displayTitle,
-                    displayPhone = identity.displayPhone,
-                    displayBio = identity.displayBio,
-                    isGroup = isGroup,
-                    lastMessagePreview = formatMessagePreview(latest),
-                    lastTimestamp = latest.timestamp,
-                    localUnreadCount = localUnread,
-                    pendingReceiptCount = pendingReceipts,
-                    totalMessages = chatMessages.size
-                )
             }
-            .sortedByDescending { it.lastTimestamp }
+            .sortedWith(
+                compareByDescending<SilentConversationSummary> { it.isPinned }
+                    .thenByDescending { it.pinnedAt }
+                    .thenByDescending { it.lastTimestamp }
+            )
     }
 
     /** Applies the active filter tab and optional search query (matches name, formatted/raw phone, bio, JID, and preview). */
@@ -332,8 +443,10 @@ object SilentInboxLogic {
             "image/gif" -> "gif"
             "audio/ogg" -> "ogg"
             "audio/mpeg", "audio/mp3" -> "mp3"
-            "audio/mp4", "audio/aac" -> "m4a"
+            "audio/mp4", "audio/aac", "audio/x-m4a" -> "m4a"
             "video/mp4" -> "mp4"
+            "video/3gpp" -> "3gp"
+            "video/webm" -> "webm"
             "application/pdf" -> "pdf"
             "text/plain" -> "txt"
             else -> when (mediaType) {
@@ -344,34 +457,114 @@ object SilentInboxLogic {
             }
         }
     }
+
+    fun buildSafeFileName(
+        messageId: String,
+        mediaType: String,
+        mimeType: String,
+        originalFileName: String
+    ): String {
+        val ext = extensionForMedia(mediaType, mimeType, originalFileName)
+        val rawBase = originalFileName.substringBeforeLast('.', "")
+            .ifBlank { "${mediaType}_${messageId}" }
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trim('_')
+            .take(40)
+            .ifBlank { "media" }
+        val suffix = messageId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(10)
+        return if (originalFileName.isNotBlank() && suffix.isNotBlank()) {
+            "${rawBase}_${suffix}.$ext"
+        } else {
+            "${rawBase}.$ext"
+        }
+    }
 }
 
 /**
- * Coordinates persistent local storage of incoming WhatsApp messages (private & group,
- * text & media), local-only read tracking, on-demand local media download (without sending
- * blue ticks), and normal read-receipt restoration when the user chooses to reply.
+ * Coordinates persistent local storage of WhatsApp messages (private & group,
+ * text & media), proactive chat initiation, session pinning, disk-backed media payloads,
+ * fast deduplicated streaming downloads, outgoing media sending, local-only read tracking,
+ * and normal read-receipt restoration when the user replies.
  */
 class SilentInboxRepository(
     private val dao: SilentMessageDao,
     private val gatewayOps: SilentGatewayOperations,
-    private val mediaDir: File
+    private val mediaDir: File,
+    private val metaDao: SilentChatMetaDao? = null,
+    private val mediaStore: SilentMediaStore = LocalDirMediaStore(mediaDir),
+    private val pendingPayloadDir: File = File(mediaDir.parentFile ?: mediaDir, "silent_pending_payloads")
 ) {
     /**
-     * In-memory cache of marshalled protobuf payloads for media received in the current
-     * process so the user can download/decrypt them on-demand without triggering markRead.
+     * In-memory cache + disk persistence of marshalled protobuf payloads for media
+     * so users can download/decrypt media on-demand even across app restarts.
      */
     private val pendingMediaPayloads = ConcurrentHashMap<String, ByteArray>()
+    private val inFlightDownloads = ConcurrentHashMap<String, CompletableDeferred<Result<String>>>()
+    private val fallbackMetaFlow = MutableStateFlow<Map<String, SilentChatMetaEntity>>(emptyMap())
 
-    val conversationsFlow: Flow<List<SilentConversationSummary>> =
-        dao.getAllMessagesFlow().map { SilentInboxLogic.buildSummaries(it) }
+    val conversationsFlow: Flow<List<SilentConversationSummary>> = combine(
+        dao.getAllMessagesFlow(),
+        metaDao?.getAllFlow() ?: MutableStateFlow(emptyList()),
+        fallbackMetaFlow
+    ) { messages, persistedMeta, memMeta ->
+        val mergedMeta = if (metaDao != null) persistedMeta else memMeta.values.toList()
+        SilentInboxLogic.buildSummaries(messages, mergedMeta)
+    }
 
     val totalLocalUnreadFlow: Flow<Int> = dao.countLocalUnreadFlow()
 
     fun messagesForChatFlow(chatJid: String): Flow<List<SilentMessageEntity>> =
         dao.getMessagesForChatFlow(chatJid)
 
-    fun hasDownloadablePayload(messageId: String): Boolean =
-        pendingMediaPayloads.containsKey(messageId)
+    fun hasDownloadablePayload(messageId: String): Boolean {
+        if (pendingMediaPayloads.containsKey(messageId)) return true
+        return payloadFileFor(messageId).let { it.exists() && it.length() > 0L }
+    }
+
+    fun isMediaLocallyAvailable(localMediaPath: String): Boolean =
+        mediaStore.isAvailable(localMediaPath)
+
+    fun describeDownloadLocation(): String = mediaStore.describeLocation()
+
+    private fun payloadFileFor(messageId: String): File {
+        val safe = messageId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(64).ifBlank { "payload" }
+        return File(pendingPayloadDir, "$safe.pb")
+    }
+
+    private fun savePendingPayload(messageId: String, payload: ByteArray) {
+        if (messageId.isBlank() || payload.isEmpty()) return
+        pendingMediaPayloads[messageId] = payload
+        try {
+            if (!pendingPayloadDir.exists()) pendingPayloadDir.mkdirs()
+            payloadFileFor(messageId).writeBytes(payload)
+        } catch (_: Exception) {
+            // In-memory cache remains active even if disk write fails
+        }
+    }
+
+    private fun loadPendingPayload(messageId: String): ByteArray? {
+        pendingMediaPayloads[messageId]?.let { return it }
+        val file = payloadFileFor(messageId)
+        if (!file.exists() || file.length() == 0L) return null
+        return try {
+            val bytes = file.readBytes()
+            pendingMediaPayloads[messageId] = bytes
+            bytes
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun clearPendingPayload(messageId: String) {
+        pendingMediaPayloads.remove(messageId)
+        runCatching { payloadFileFor(messageId).delete() }
+    }
+
+    /** Removes any stale Status (`@broadcast`) or Channel (`@newsletter`) rows from local storage. */
+    suspend fun cleanupSystemNoiseChats() {
+        dao.deleteSystemNoiseChats()
+        metaDao?.deleteSystemNoiseChats()
+    }
 
     /** Records an incoming text message (private or group) into the local Silent Inbox. */
     suspend fun recordIncomingText(
@@ -385,6 +578,11 @@ class SilentInboxRepository(
     ): SilentMessageEntity {
         val normalizedChat = chat.ifBlank { sender }
         val normalizedSender = sender.ifBlank { normalizedChat }
+        if (SilentInboxLogic.isIgnoredSystemJid(normalizedChat) ||
+            SilentInboxLogic.isIgnoredSystemJid(normalizedSender)
+        ) {
+            throw IllegalArgumentException("Status/Channel JID is ignored in Silent Inbox")
+        }
         val groupChat = isGroup || normalizedChat.endsWith("@g.us")
 
         val resolvedSenderName = gatewayOps.resolveDisplayName(normalizedSender)
@@ -428,13 +626,18 @@ class SilentInboxRepository(
         return entity
     }
 
-    /** Records an incoming media message (image/audio/video/document) and keeps its payload for on-demand local viewing. */
+    /** Records an incoming media message (image/audio/video/document) and persists its payload for on-demand local viewing. */
     suspend fun recordIncomingMedia(
         media: WaMediaMessage,
         readReceiptSent: Boolean
     ): SilentMessageEntity {
         val normalizedChat = media.chat.ifBlank { media.sender }
         val normalizedSender = media.sender.ifBlank { normalizedChat }
+        if (SilentInboxLogic.isIgnoredSystemJid(normalizedChat) ||
+            SilentInboxLogic.isIgnoredSystemJid(normalizedSender)
+        ) {
+            throw IllegalArgumentException("Status/Channel JID is ignored in Silent Inbox")
+        }
         val groupChat = media.isGroup || normalizedChat.endsWith("@g.us")
         val rowId = media.messageId.ifBlank { media.id }
 
@@ -479,10 +682,91 @@ class SilentInboxRepository(
             timestamp = SilentInboxLogic.normalizeTimestampMs(media.timestamp)
         )
         if (media.payload.isNotEmpty()) {
-            pendingMediaPayloads[rowId] = media.payload
+            savePendingPayload(rowId, media.payload)
         }
         dao.insert(entity)
         return entity
+    }
+
+    /**
+     * Proactively creates or opens a WhatsApp conversation so the user can start chatting
+     * with a number first without waiting for an incoming message.
+     */
+    suspend fun startNewChat(rawTarget: String): Result<SilentChatMetaEntity> = withContext(Dispatchers.IO) {
+        val jid = SilentInboxLogic.normalizeTargetJid(rawTarget)
+            ?: return@withContext Result.failure(
+                IllegalArgumentException("Nomor atau JID WhatsApp tidak valid. Contoh: 081234567890 atau 6281234567890.")
+            )
+        val existing = getMeta(jid)
+        val isGroup = jid.endsWith("@g.us")
+        val resolvedName = gatewayOps.resolveDisplayName(jid).ifBlank { existing?.customTitle.orEmpty() }
+        val resolvedPhone = if (isGroup) {
+            ""
+        } else {
+            SilentInboxLogic.formatInternationalPhone(
+                gatewayOps.resolvePhoneNumber(jid).ifBlank { jid }
+            ).ifBlank { existing?.chatPhone.orEmpty() }
+        }
+        val resolvedBio = gatewayOps.resolveBio(jid).ifBlank { existing?.chatBio.orEmpty() }
+
+        val meta = SilentChatMetaEntity(
+            chatJid = jid,
+            customTitle = resolvedName,
+            chatPhone = resolvedPhone,
+            chatBio = resolvedBio,
+            isGroup = isGroup,
+            isPinned = existing?.isPinned ?: false,
+            pinnedAt = existing?.pinnedAt ?: 0L,
+            createdAt = existing?.createdAt ?: System.currentTimeMillis()
+        )
+        upsertMeta(meta)
+        Result.success(meta)
+    }
+
+    suspend fun setChatPinned(chatJid: String, pinned: Boolean) {
+        if (chatJid.isBlank() || SilentInboxLogic.isIgnoredSystemJid(chatJid)) return
+        val existing = getMeta(chatJid)
+        val updated = (existing ?: SilentChatMetaEntity(
+            chatJid = chatJid,
+            isGroup = chatJid.endsWith("@g.us")
+        )).copy(
+            isPinned = pinned,
+            pinnedAt = if (pinned) System.currentTimeMillis() else 0L
+        )
+        upsertMeta(updated)
+    }
+
+    suspend fun setChatsPinned(chatJids: Collection<String>, pinned: Boolean) {
+        val baseTime = System.currentTimeMillis()
+        chatJids.forEachIndexed { idx, jid ->
+            if (jid.isNotBlank() && !SilentInboxLogic.isIgnoredSystemJid(jid)) {
+                val existing = getMeta(jid)
+                val updated = (existing ?: SilentChatMetaEntity(
+                    chatJid = jid,
+                    isGroup = jid.endsWith("@g.us")
+                )).copy(
+                    isPinned = pinned,
+                    pinnedAt = if (pinned) baseTime + idx else 0L
+                )
+                upsertMeta(updated)
+            }
+        }
+    }
+
+    private suspend fun getMeta(chatJid: String): SilentChatMetaEntity? {
+        return if (metaDao != null) {
+            metaDao.getByChatJid(chatJid)
+        } else {
+            fallbackMetaFlow.value[chatJid]
+        }
+    }
+
+    private suspend fun upsertMeta(meta: SilentChatMetaEntity) {
+        if (metaDao != null) {
+            metaDao.upsert(meta)
+        } else {
+            fallbackMetaFlow.value = fallbackMetaFlow.value + (meta.chatJid to meta)
+        }
     }
 
     /**
@@ -492,6 +776,11 @@ class SilentInboxRepository(
     suspend fun markChatReadLocally(chatJid: String) {
         if (chatJid.isBlank()) return
         dao.markChatReadLocally(chatJid)
+    }
+
+    suspend fun markChatsReadLocally(chatJids: List<String>) {
+        if (chatJids.isEmpty()) return
+        dao.markChatsReadLocally(chatJids)
     }
 
     /**
@@ -504,7 +793,8 @@ class SilentInboxRepository(
     /** One-shot snapshot of recent conversation summaries for the home screen widget. */
     suspend fun getRecentSummaries(limitMessages: Int = 200): List<SilentConversationSummary> {
         val recent = dao.getRecentMessages(limitMessages)
-        return SilentInboxLogic.buildSummaries(recent)
+        val meta = metaDao?.getAll() ?: fallbackMetaFlow.value.values.toList()
+        return SilentInboxLogic.buildSummaries(recent, meta)
     }
 
     /** One-shot snapshot of locally unread incoming messages for a chat (used by Silent notifications). */
@@ -514,53 +804,106 @@ class SilentInboxRepository(
     }
 
     /**
-     * Downloads and decrypts a media attachment to app-internal storage on demand
-     * without sending any WhatsApp read receipt.
+     * Downloads and decrypts a media attachment to the user's configured storage location
+     * using streaming Go -> disk transfer and in-flight deduplication without sending blue ticks.
+     * Returns the saved file path or `content://` URI string.
      */
-    suspend fun downloadMediaLocally(message: SilentMessageEntity): Result<File> =
+    suspend fun downloadMediaLocally(message: SilentMessageEntity): Result<String> =
         withContext(Dispatchers.IO) {
-            if (message.localMediaPath.isNotBlank()) {
-                val existing = File(message.localMediaPath)
-                if (existing.exists() && existing.length() > 0) {
-                    return@withContext Result.success(existing)
-                }
+            if (message.localMediaPath.isNotBlank() && mediaStore.isAvailable(message.localMediaPath)) {
+                return@withContext Result.success(message.localMediaPath)
             }
-            val payload = pendingMediaPayloads[message.id]
-                ?: return@withContext Result.failure(
-                    IllegalStateException("Payload media tidak lagi tersedia di memori (diterima sebelum aplikasi dimulai ulang).")
-                )
 
-            val downloaded = gatewayOps.downloadMedia(payload)
-            if (downloaded.isFailure) {
-                return@withContext Result.failure(
-                    downloaded.exceptionOrNull() ?: IllegalStateException("Gagal mengunduh media.")
-                )
+            // Deduplicate concurrent download attempts for the same messageId
+            val newDeferred = CompletableDeferred<Result<String>>()
+            val existingDeferred = inFlightDownloads.putIfAbsent(message.id, newDeferred)
+            if (existingDeferred != null) {
+                return@withContext existingDeferred.await()
             }
 
             try {
-                if (!mediaDir.exists()) mediaDir.mkdirs()
-                val ext = SilentInboxLogic.extensionForMedia(
+                val payload = loadPendingPayload(message.id)
+                if (payload == null) {
+                    val fail = Result.failure<String>(
+                        IllegalStateException("Payload media tidak ditemukan untuk diunduh ulang.")
+                    )
+                    newDeferred.complete(fail)
+                    return@withContext fail
+                }
+
+                val fileName = SilentInboxLogic.buildSafeFileName(
+                    messageId = message.id,
                     mediaType = message.mediaType,
                     mimeType = message.mimeType,
-                    fileName = message.fileName
+                    originalFileName = message.fileName
                 )
-                val safeId = message.id.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(48)
-                val outFile = File(mediaDir, "${safeId}.$ext")
-                outFile.writeBytes(downloaded.getOrThrow())
-                dao.updateLocalMediaPath(message.id, outFile.absolutePath)
-                pendingMediaPayloads.remove(message.id)
-                Result.success(outFile)
+
+                val directTarget = mediaStore.directTargetFileIfSupported(fileName)
+                val savedResult: Result<String> = if (directTarget != null) {
+                    val dlRes = gatewayOps.downloadMediaToFile(payload, directTarget)
+                    if (dlRes.isSuccess && directTarget.exists() && directTarget.length() > 0L) {
+                        Result.success(directTarget.absolutePath)
+                    } else {
+                        Result.failure(dlRes.exceptionOrNull() ?: IllegalStateException("Gagal mengunduh media."))
+                    }
+                } else {
+                    val tempDir = File(mediaDir, ".tmp").apply { mkdirs() }
+                    val tempFile = File(tempDir, "${UUID.randomUUID()}_$fileName")
+                    try {
+                        val dlRes = gatewayOps.downloadMediaToFile(payload, tempFile)
+                        if (dlRes.isFailure || !tempFile.exists() || tempFile.length() == 0L) {
+                            Result.failure(dlRes.exceptionOrNull() ?: IllegalStateException("Gagal mengunduh media."))
+                        } else {
+                            mediaStore.saveFromTempFile(
+                                tempFile = tempFile,
+                                fileName = fileName,
+                                mimeType = message.mimeType,
+                                mediaType = message.mediaType
+                            )
+                        }
+                    } finally {
+                        runCatching { tempFile.delete() }
+                    }
+                }
+
+                if (savedResult.isSuccess) {
+                    val savedPath = savedResult.getOrThrow()
+                    dao.updateLocalMediaPath(message.id, savedPath)
+                    clearPendingPayload(message.id)
+                }
+                newDeferred.complete(savedResult)
+                savedResult
             } catch (e: Exception) {
-                Result.failure(e)
+                val fail = Result.failure<String>(e)
+                newDeferred.complete(fail)
+                fail
+            } finally {
+                inFlightDownloads.remove(message.id, newDeferred)
             }
         }
 
     /**
-     * Sends a reply from the Silent Reader and restores normal WhatsApp read behavior
-     * for this chat:
-     * 1. Flushes pending read receipts (blue ticks) for withheld incoming messages in [chatJid].
-     * 2. Sends the outgoing text reply to WhatsApp.
-     * 3. Stores the outgoing reply in the local Silent Inbox thread.
+     * Flushes any withheld read receipts for [chatJid] when sending a message/media,
+     * restoring normal read behavior for that chat.
+     */
+    private suspend fun restoreReadReceiptsBeforeSend(chatJid: String) {
+        val pending = dao.getPendingReadReceipts(chatJid)
+        for (msg in pending) {
+            gatewayOps.markReadExplicit(
+                chat = chatJid,
+                sender = msg.senderJid,
+                messageId = msg.whatsappMessageId
+            )
+        }
+        if (pending.isNotEmpty()) {
+            dao.markReadReceiptsSent(chatJid)
+        }
+        dao.markChatReadLocally(chatJid)
+    }
+
+    /**
+     * Sends a reply (or initial message) from the Silent Reader and restores normal WhatsApp read
+     * behavior for this chat.
      */
     suspend fun replyAndRestoreReadReceipts(chatJid: String, replyText: String): Result<Unit> {
         val trimmed = replyText.trim()
@@ -568,82 +911,167 @@ class SilentInboxRepository(
             return Result.failure(IllegalArgumentException("Tujuan percakapan tidak valid."))
         }
         if (trimmed.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Pesan balasan tidak boleh kosong."))
+            return Result.failure(IllegalArgumentException("Pesan tidak boleh kosong."))
         }
         if (!gatewayOps.isGatewayConnected) {
-            return Result.failure(IllegalStateException("WhatsApp Gateway belum terhubung. Hubungkan dulu untuk membalas."))
+            return Result.failure(IllegalStateException("WhatsApp Gateway belum terhubung. Hubungkan dulu untuk mengirim pesan."))
         }
 
-        // Step 1: Restore normal read state (centang biru) for previously withheld messages
-        val pending = dao.getPendingReadReceipts(chatJid)
-        var anyReceiptFailed = false
-        for (msg in pending) {
-            val receiptResult = gatewayOps.markReadExplicit(
-                chat = chatJid,
-                sender = msg.senderJid,
-                messageId = msg.whatsappMessageId
-            )
-            if (receiptResult.isFailure) {
-                anyReceiptFailed = true
-            }
-        }
-        if (pending.isNotEmpty() && !anyReceiptFailed) {
-            dao.markReadReceiptsSent(chatJid)
-        } else if (pending.isNotEmpty()) {
-            // Even if one older message receipt failed, mark receipts sent once sendText succeeds below
-            dao.markReadReceiptsSent(chatJid)
-        }
-        dao.markChatReadLocally(chatJid)
+        restoreReadReceiptsBeforeSend(chatJid)
 
-        // Step 2: Send the actual reply message to WhatsApp
         val sendResult = gatewayOps.sendText(chatJid, trimmed)
         if (sendResult.isFailure) {
             return Result.failure(
-                sendResult.exceptionOrNull() ?: IllegalStateException("Gagal mengirim balasan ke WhatsApp.")
+                sendResult.exceptionOrNull() ?: IllegalStateException("Gagal mengirim pesan ke WhatsApp.")
             )
         }
 
-        // Step 3: Persist outgoing reply in the thread
         val sentId = sendResult.getOrDefault("").ifBlank { UUID.randomUUID().toString() }
+        persistOutgoingEntity(
+            chatJid = chatJid,
+            sentId = sentId,
+            content = trimmed,
+            mediaType = SilentMessageEntity.MEDIA_TYPE_TEXT,
+            mimeType = "",
+            fileName = "",
+            localMediaPath = ""
+        )
+        return Result.success(Unit)
+    }
+
+    /**
+     * Sends media (image, video, audio/voice note, or document) to [chatJid], restores
+     * read receipts for that chat, and saves a local copy so it renders/plays immediately inside the app.
+     */
+    suspend fun sendMediaAndRestoreReadReceipts(
+        chatJid: String,
+        mediaType: String,
+        bytes: ByteArray,
+        mimeType: String,
+        fileName: String,
+        caption: String = "",
+        voiceNote: Boolean = false
+    ): Result<SilentMessageEntity> {
+        if (chatJid.isBlank()) {
+            return Result.failure(IllegalArgumentException("Tujuan percakapan tidak valid."))
+        }
+        if (bytes.isEmpty()) {
+            return Result.failure(IllegalArgumentException("File media kosong atau gagal dibaca."))
+        }
+        if (!gatewayOps.isGatewayConnected) {
+            return Result.failure(IllegalStateException("WhatsApp Gateway belum terhubung. Hubungkan dulu untuk mengirim media."))
+        }
+
+        restoreReadReceiptsBeforeSend(chatJid)
+
+        val cleanCaption = caption.trim()
+        val sendResult = when (mediaType) {
+            SilentMessageEntity.MEDIA_TYPE_IMAGE ->
+                gatewayOps.sendImage(chatJid, bytes, mimeType.ifBlank { "image/jpeg" }, cleanCaption)
+            SilentMessageEntity.MEDIA_TYPE_VIDEO ->
+                gatewayOps.sendVideo(chatJid, bytes, mimeType.ifBlank { "video/mp4" }, cleanCaption)
+            SilentMessageEntity.MEDIA_TYPE_AUDIO ->
+                gatewayOps.sendAudio(chatJid, bytes, mimeType.ifBlank { "audio/ogg" }, voiceNote)
+            else ->
+                gatewayOps.sendDocument(
+                    chatJid,
+                    bytes,
+                    mimeType.ifBlank { "application/octet-stream" },
+                    fileName.ifBlank { "dokumen" }
+                )
+        }
+        if (sendResult.isFailure) {
+            return Result.failure(
+                sendResult.exceptionOrNull() ?: IllegalStateException("Gagal mengirim media ke WhatsApp.")
+            )
+        }
+
+        val sentId = sendResult.getOrDefault("").ifBlank { UUID.randomUUID().toString() }
+        val safeName = SilentInboxLogic.buildSafeFileName(
+            messageId = sentId,
+            mediaType = mediaType,
+            mimeType = mimeType,
+            originalFileName = fileName
+        )
+        val localCopy = mediaStore.saveBytes(bytes, safeName, mimeType, mediaType).getOrDefault("")
+        val saved = persistOutgoingEntity(
+            chatJid = chatJid,
+            sentId = sentId,
+            content = cleanCaption,
+            mediaType = mediaType,
+            mimeType = mimeType,
+            fileName = fileName,
+            localMediaPath = localCopy
+        )
+        return Result.success(saved)
+    }
+
+    private suspend fun persistOutgoingEntity(
+        chatJid: String,
+        sentId: String,
+        content: String,
+        mediaType: String,
+        mimeType: String,
+        fileName: String,
+        localMediaPath: String
+    ): SilentMessageEntity {
         val isGroupChat = chatJid.endsWith("@g.us")
+        val existingMeta = getMeta(chatJid)
         val resolvedChatName = gatewayOps.resolveDisplayName(chatJid)
+            .ifBlank { existingMeta?.customTitle.orEmpty() }
         val resolvedChatPhone = if (isGroupChat) {
             ""
         } else {
             SilentInboxLogic.formatInternationalPhone(
                 gatewayOps.resolvePhoneNumber(chatJid).ifBlank { chatJid }
-            )
+            ).ifBlank { existingMeta?.chatPhone.orEmpty() }
         }
         val resolvedChatBio = gatewayOps.resolveBio(chatJid)
-        dao.insert(
-            SilentMessageEntity(
-                id = sentId,
-                chatJid = chatJid,
-                senderJid = "Me",
-                chatName = resolvedChatName,
-                senderName = "Anda",
-                chatPhone = resolvedChatPhone,
-                senderPhone = "",
-                chatBio = resolvedChatBio,
-                isGroup = isGroupChat,
-                whatsappMessageId = sentId,
-                content = trimmed,
-                mediaType = SilentMessageEntity.MEDIA_TYPE_TEXT,
-                isOutgoing = true,
-                isReadLocally = true,
-                readReceiptSent = true,
-                timestamp = System.currentTimeMillis()
-            )
+            .ifBlank { existingMeta?.chatBio.orEmpty() }
+
+        val entity = SilentMessageEntity(
+            id = sentId,
+            chatJid = chatJid,
+            senderJid = "Me",
+            chatName = resolvedChatName,
+            senderName = "Anda",
+            chatPhone = resolvedChatPhone,
+            senderPhone = "",
+            chatBio = resolvedChatBio,
+            isGroup = isGroupChat,
+            whatsappMessageId = sentId,
+            content = content,
+            mediaType = mediaType,
+            mimeType = mimeType,
+            fileName = fileName,
+            localMediaPath = localMediaPath,
+            isOutgoing = true,
+            isReadLocally = true,
+            readReceiptSent = true,
+            timestamp = System.currentTimeMillis()
         )
-        return Result.success(Unit)
+        dao.insert(entity)
+        return entity
     }
 
     suspend fun deleteChat(chatJid: String) {
         dao.deleteChat(chatJid)
+        metaDao?.deleteByChatJid(chatJid)
+        fallbackMetaFlow.value = fallbackMetaFlow.value - chatJid
+    }
+
+    suspend fun deleteChats(chatJids: List<String>) {
+        if (chatJids.isEmpty()) return
+        dao.deleteChats(chatJids)
+        metaDao?.deleteByChatJids(chatJids)
+        fallbackMetaFlow.value = fallbackMetaFlow.value - chatJids.toSet()
     }
 
     suspend fun clearAll() {
         pendingMediaPayloads.clear()
+        runCatching { pendingPayloadDir.deleteRecursively() }
         dao.clearAll()
+        metaDao?.clearAll()
+        fallbackMetaFlow.value = emptyMap()
     }
 }

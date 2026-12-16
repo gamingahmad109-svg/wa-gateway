@@ -97,6 +97,22 @@ class RoomAgentSessionRepository(
         Unit
     }
 
+    override suspend fun setSessionPinned(sessionId: String, pinned: Boolean): Unit = withContext(Dispatchers.IO) {
+        sessionDao.setPinned(
+            sessionId = sessionId,
+            pinned = pinned,
+            pinnedAt = if (pinned) System.currentTimeMillis() else 0L
+        )
+        Unit
+    }
+
+    override suspend fun deleteSessions(sessionIds: List<String>): Unit = withContext(Dispatchers.IO) {
+        if (sessionIds.isNotEmpty()) {
+            sessionDao.deleteSessionsByIds(sessionIds)
+        }
+        Unit
+    }
+
     override suspend fun getAllSessions(): List<AgentSession> = withContext(Dispatchers.IO) {
         sessionDao.getAllSessions().map { it.toDomain() }
     }
