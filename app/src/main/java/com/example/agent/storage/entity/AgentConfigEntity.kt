@@ -49,9 +49,13 @@ data class AgentConfigEntity(
     // --- Silent / Spy Read Mode -----------------------------------------------------
     /** When true, incoming WhatsApp read receipts (markRead) and typing indicators are withheld. */
     val silentModeEnabled: Boolean = false,
+    /** Optional auto-reply sent to incoming WhatsApp callers when enabled (suppressed in Silent Mode). */
+    val callBusyAutoReplyEnabled: Boolean = false,
+    val callBusyAutoReplyText: String = DEFAULT_CALL_AUTO_REPLY,
     val updatedAt: Long = System.currentTimeMillis()
 ) {
     companion object {
         const val DEFAULT_CONFIG_ID = "default_config"
+        const val DEFAULT_CALL_AUTO_REPLY = "Maaf, saya sedang tidak bisa mengangkat panggilan saat ini."
     }
 }

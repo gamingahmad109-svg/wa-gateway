@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Memory
@@ -127,6 +128,9 @@ fun SettingsScreen(
     val visionModelId by viewModel.visionModelId.collectAsState()
     val visionGeminiNative by viewModel.visionGeminiNative.collectAsState()
     val downloadConfig by viewModel.silentDownloadConfig.collectAsState()
+    val isSilentMode by viewModel.isSilentModeEnabled.collectAsState()
+    val callBusyAutoReplyEnabled by viewModel.callBusyAutoReplyEnabled.collectAsState()
+    val callBusyAutoReplyText by viewModel.callBusyAutoReplyText.collectAsState()
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -145,6 +149,7 @@ fun SettingsScreen(
     var expandModel by remember { mutableStateOf(true) }
     var expandPersona by remember { mutableStateOf(false) }
     var expandMediaStorage by remember { mutableStateOf(false) }
+    var expandCallReply by remember { mutableStateOf(false) }
     var expandSecurity by remember { mutableStateOf(pendingApprovals.isNotEmpty()) }
     var expandMemory by remember { mutableStateOf(false) }
     var expandVision by remember { mutableStateOf(false) }
@@ -447,6 +452,49 @@ fun SettingsScreen(
                 checked = downloadConfig.autoDownloadSmallMedia,
                 onCheckedChange = { viewModel.setAutoDownloadSmallMedia(it) }
             )
+        }
+
+        // 2b-call. Auto-Balas Panggilan Masuk (Log Panggilan)
+        val callReplySummary = when {
+            callBusyAutoReplyEnabled && isSilentMode -> "Aktif · Dijeda (Silent Mode)"
+            callBusyAutoReplyEnabled -> "Aktif"
+            else -> "Nonaktif"
+        }
+        CollapsibleSectionCard(
+            title = "Auto-Balas Panggilan Masuk",
+            summary = callReplySummary,
+            icon = Icons.Default.Call,
+            accentColor = AgentWhatsAppGreen,
+            expanded = expandCallReply,
+            onToggle = { expandCallReply = !expandCallReply }
+        ) {
+            SettingSwitchRow(
+                title = "Balas Otomatis Saat Panggilan Masuk",
+                subtitle = "Kirim pesan teks ke penelepon WhatsApp (otomatis dijeda saat Silent Mode aktif agar privasi tetap terjaga)",
+                checked = callBusyAutoReplyEnabled,
+                onCheckedChange = { viewModel.setCallBusyAutoReplyEnabled(it) },
+                switchModifier = Modifier.testTag("settings_call_autoreply_switch")
+            )
+
+            OutlinedTextField(
+                value = callBusyAutoReplyText,
+                onValueChange = { viewModel.callBusyAutoReplyText.value = it },
+                label = { Text("Teks Balasan Sibuk") },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                minLines = 2,
+                maxLines = 4
+            )
+
+            FilledTonalButton(
+                onClick = { viewModel.saveCallBusyAutoReplyText() },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(imageVector = Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Simpan Pesan Panggilan")
+            }
         }
 
         // 2c. Keamanan & Akses

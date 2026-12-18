@@ -21,6 +21,9 @@ interface SilentChatMetaDao {
     @Query("SELECT * FROM silent_chat_meta WHERE chatJid = :chatJid LIMIT 1")
     suspend fun getByChatJid(chatJid: String): SilentChatMetaEntity?
 
+    @Query("UPDATE silent_chat_meta SET avatarPath = :avatarPath WHERE chatJid = :chatJid")
+    suspend fun updateAvatarPath(chatJid: String, avatarPath: String)
+
     @Query("DELETE FROM silent_chat_meta WHERE chatJid = :chatJid")
     suspend fun deleteByChatJid(chatJid: String)
 

@@ -96,6 +96,10 @@ class WaGatewayManager private constructor(context: Context) :
 
     private val messageListeners = java.util.concurrent.CopyOnWriteArrayList<IncomingMessageListener>()
     private val mediaListeners = java.util.concurrent.CopyOnWriteArrayList<IncomingMediaListener>()
+    private val revokeListeners = java.util.concurrent.CopyOnWriteArrayList<IncomingRevokeListener>()
+    private val editListeners = java.util.concurrent.CopyOnWriteArrayList<IncomingEditListener>()
+    private val reactionListeners = java.util.concurrent.CopyOnWriteArrayList<IncomingReactionListener>()
+    private val callListeners = java.util.concurrent.CopyOnWriteArrayList<IncomingCallListener>()
 
     fun addMessageListener(listener: IncomingMessageListener) {
         messageListeners.add(listener)
@@ -111,6 +115,38 @@ class WaGatewayManager private constructor(context: Context) :
 
     fun removeMediaListener(listener: IncomingMediaListener) {
         mediaListeners.remove(listener)
+    }
+
+    fun addRevokeListener(listener: IncomingRevokeListener) {
+        revokeListeners.add(listener)
+    }
+
+    fun removeRevokeListener(listener: IncomingRevokeListener) {
+        revokeListeners.remove(listener)
+    }
+
+    fun addEditListener(listener: IncomingEditListener) {
+        editListeners.add(listener)
+    }
+
+    fun removeEditListener(listener: IncomingEditListener) {
+        editListeners.remove(listener)
+    }
+
+    fun addReactionListener(listener: IncomingReactionListener) {
+        reactionListeners.add(listener)
+    }
+
+    fun removeReactionListener(listener: IncomingReactionListener) {
+        reactionListeners.remove(listener)
+    }
+
+    fun addCallListener(listener: IncomingCallListener) {
+        callListeners.add(listener)
+    }
+
+    fun removeCallListener(listener: IncomingCallListener) {
+        callListeners.remove(listener)
     }
 
     init {
@@ -228,6 +264,59 @@ class WaGatewayManager private constructor(context: Context) :
             Result.success(messageId)
         } catch (e: Throwable) {
             addLog("Failed to send message: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun sendTextReply(
+        target: String,
+        text: String,
+        quotedMsgId: String,
+        quotedParticipant: String,
+        quotedText: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
+            if (!c.isConnected) {
+                return@withContext Result.failure(IllegalStateException("Gateway is not connected to WhatsApp"))
+            }
+            val messageId = c.sendTextReply(target, text, quotedMsgId, quotedParticipant, quotedText)
+            addLog("Quoted reply sent to $target (quoted=$quotedMsgId, id=$messageId)")
+
+            val outgoing = WaMessage(
+                id = messageId.ifBlank { UUID.randomUUID().toString() },
+                sender = "Me (Gateway)",
+                text = text,
+                timestamp = System.currentTimeMillis() / 1000,
+                isOutgoing = true,
+                replyToId = quotedMsgId,
+                replyToSender = quotedParticipant,
+                replyToPreview = quotedText
+            )
+            _messages.value = listOf(outgoing) + _messages.value
+            Result.success(messageId)
+        } catch (e: Throwable) {
+            addLog("Failed to send quoted reply: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun sendReaction(
+        chat: String,
+        sender: String,
+        targetMsgId: String,
+        emoji: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
+            if (!c.isConnected) {
+                return@withContext Result.failure(IllegalStateException("Gateway is not connected to WhatsApp"))
+            }
+            c.sendReaction(chat, sender, targetMsgId, emoji)
+            addLog("Reaction '${emoji.ifBlank { "removed" }}' sent to $chat on $targetMsgId")
+            Result.success(Unit)
+        } catch (e: Throwable) {
+            addLog("Failed to send reaction: ${e.message}")
             Result.failure(e)
         }
     }
@@ -388,6 +477,42 @@ class WaGatewayManager private constructor(context: Context) :
         }
     }
 
+    /**
+     * Returns synced WhatsApp contacts from whatsmeow's local Contacts store without emitting
+     * any read receipts or presence updates.
+     */
+    override suspend fun fetchContacts(): List<WaContactItem> = withContext(Dispatchers.IO) {
+        try {
+            val raw = client?.getContactsJSON().orEmpty()
+            SilentInboxLogic.parseContactsJson(raw)
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Downloads and caches a WhatsApp contact or group profile picture into [destFile].
+     * Returns the resulting local path (or "" if no picture is available).
+     */
+    override suspend fun downloadProfilePicture(
+        jid: String,
+        destFile: File,
+        preview: Boolean
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (jid.isBlank()) return@withContext Result.success("")
+        try {
+            val c = client ?: return@withContext Result.failure(IllegalStateException("Gateway not initialized"))
+            if (!c.isConnected) {
+                return@withContext Result.failure(IllegalStateException("Gateway is not connected"))
+            }
+            destFile.parentFile?.mkdirs()
+            val savedPath = c.downloadProfilePicture(jid, destFile.absolutePath, preview).orEmpty()
+            Result.success(savedPath)
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+    }
+
     /** Sends a read receipt (centang biru) for an incoming message when Silent Mode is OFF. */
     suspend fun markRead(chat: String, sender: String, messageId: String): Result<Unit> {
         if (_isSilentMode.value) {
@@ -503,7 +628,10 @@ class WaGatewayManager private constructor(context: Context) :
         isGroup: Boolean,
         text: String,
         messageId: String,
-        timestamp: Long
+        timestamp: Long,
+        replyToId: String,
+        replyToSender: String,
+        replyToPreview: String
     ) {
         if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(sender)) {
             return
@@ -514,7 +642,10 @@ class WaGatewayManager private constructor(context: Context) :
                 sender = sender,
                 text = text,
                 timestamp = timestamp,
-                isOutgoing = false
+                isOutgoing = false,
+                replyToId = replyToId,
+                replyToSender = replyToSender,
+                replyToPreview = replyToPreview
             )
             _messages.value = listOf(msg) + _messages.value
             addLog("Received message from $sender${if (isGroup) " in group $chat" else ""}")
@@ -528,7 +659,7 @@ class WaGatewayManager private constructor(context: Context) :
 
             for (listener in messageListeners) {
                 try {
-                    listener(sender, chat, isGroup, text, messageId, timestamp)
+                    listener(sender, chat, isGroup, text, messageId, timestamp, replyToId, replyToSender, replyToPreview)
                 } catch (e: Throwable) {
                     addLog("Error in message listener: ${e.message}")
                 }
@@ -546,6 +677,10 @@ class WaGatewayManager private constructor(context: Context) :
         filename: String,
         messageId: String,
         timestamp: Long,
+        isViewOnce: Boolean,
+        replyToId: String,
+        replyToSender: String,
+        replyToPreview: String,
         payload: ByteArray
     ) {
         if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(sender)) {
@@ -562,10 +697,16 @@ class WaGatewayManager private constructor(context: Context) :
                 filename = filename,
                 messageId = messageId,
                 timestamp = timestamp,
-                payload = payload
+                payload = payload,
+                isViewOnce = isViewOnce,
+                replyToId = replyToId,
+                replyToSender = replyToSender,
+                replyToPreview = replyToPreview
             )
             _mediaMessages.value = listOf(media) + _mediaMessages.value.take(49)
-            addLog("Received $mediaType media from $sender (${payload.size} B protobuf)")
+            addLog(
+                "Received ${if (isViewOnce) "view-once " else ""}$mediaType media from $sender (${payload.size} B protobuf)"
+            )
 
             if (messageId.isNotBlank() && !_isSilentMode.value) {
                 markReadExplicit(media.chat, sender, messageId)
@@ -577,6 +718,90 @@ class WaGatewayManager private constructor(context: Context) :
                     listener(media)
                 } catch (e: Throwable) {
                     addLog("Error in media listener: ${e.message}")
+                }
+            }
+        }
+    }
+
+    override fun onMessageRevoked(
+        chat: String,
+        sender: String,
+        targetMessageId: String,
+        isFromMe: Boolean,
+        timestamp: Long
+    ) {
+        if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(sender)) return
+        scope.launch {
+            addLog("Message revoked in $chat (id=$targetMessageId)")
+            for (listener in revokeListeners) {
+                try {
+                    listener(chat, sender, targetMessageId, isFromMe, timestamp)
+                } catch (e: Throwable) {
+                    addLog("Error in revoke listener: ${e.message}")
+                }
+            }
+        }
+    }
+
+    override fun onMessageEdited(
+        chat: String,
+        sender: String,
+        targetMessageId: String,
+        newText: String,
+        isFromMe: Boolean,
+        timestamp: Long
+    ) {
+        if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(sender)) return
+        scope.launch {
+            addLog("Message edited in $chat (id=$targetMessageId)")
+            for (listener in editListeners) {
+                try {
+                    listener(chat, sender, targetMessageId, newText, isFromMe, timestamp)
+                } catch (e: Throwable) {
+                    addLog("Error in edit listener: ${e.message}")
+                }
+            }
+        }
+    }
+
+    override fun onReaction(
+        chat: String,
+        sender: String,
+        targetMessageId: String,
+        emoji: String,
+        isFromMe: Boolean,
+        timestamp: Long
+    ) {
+        if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(sender)) return
+        scope.launch {
+            addLog("Reaction '$emoji' in $chat on $targetMessageId")
+            for (listener in reactionListeners) {
+                try {
+                    listener(chat, sender, targetMessageId, emoji, isFromMe, timestamp)
+                } catch (e: Throwable) {
+                    addLog("Error in reaction listener: ${e.message}")
+                }
+            }
+        }
+    }
+
+    override fun onCallEvent(
+        caller: String,
+        chat: String,
+        isVideo: Boolean,
+        isGroup: Boolean,
+        status: String,
+        callId: String,
+        timestamp: Long
+    ) {
+        if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(caller)) return
+        scope.launch {
+            addLog("Call event [$status] ${if (isVideo) "video" else "voice"} from $caller (id=$callId)")
+            for (listener in callListeners) {
+                try {
+                    listener(caller, chat, isVideo, isGroup, status, callId, timestamp)
+                } catch (e: Throwable) {
+                    addLog("Error in call listener: ${e.message}")
                 }
             }
         }
@@ -598,20 +823,13 @@ class WaGatewayManager private constructor(context: Context) :
 }
 
 /**
- * Callback contract for incoming WhatsApp media messages (image/audio/video/document).
+ * Callback contract for incoming WhatsApp media messages (image/audio/video/document/sticker).
  * The payload can be downloaded via [WaGatewayManager.downloadMedia].
  */
 typealias IncomingMediaListener = (media: WaMediaMessage) -> Unit
 
 /**
- * Callback contract for incoming WhatsApp text messages.
- *
- * @param sender the author of the message (group participant inside a group chat)
- * @param chat   the conversation JID, use it as the reply target
- * @param isGroup true when the message came from a group conversation
- * @param text   plain text content
- * @param messageId WhatsApp message ID, used for read receipts and message edits
- * @param timestamp unix timestamp in seconds
+ * Callback contract for incoming WhatsApp text messages (including quoted reply metadata).
  */
 typealias IncomingMessageListener = (
     sender: String,
@@ -619,5 +837,44 @@ typealias IncomingMessageListener = (
     isGroup: Boolean,
     text: String,
     messageId: String,
+    timestamp: Long,
+    replyToId: String,
+    replyToSender: String,
+    replyToPreview: String
+) -> Unit
+
+typealias IncomingRevokeListener = (
+    chat: String,
+    sender: String,
+    targetMessageId: String,
+    isFromMe: Boolean,
+    timestamp: Long
+) -> Unit
+
+typealias IncomingEditListener = (
+    chat: String,
+    sender: String,
+    targetMessageId: String,
+    newText: String,
+    isFromMe: Boolean,
+    timestamp: Long
+) -> Unit
+
+typealias IncomingReactionListener = (
+    chat: String,
+    sender: String,
+    targetMessageId: String,
+    emoji: String,
+    isFromMe: Boolean,
+    timestamp: Long
+) -> Unit
+
+typealias IncomingCallListener = (
+    caller: String,
+    chat: String,
+    isVideo: Boolean,
+    isGroup: Boolean,
+    status: String,
+    callId: String,
     timestamp: Long
 ) -> Unit

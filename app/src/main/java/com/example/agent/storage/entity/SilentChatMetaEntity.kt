@@ -14,6 +14,7 @@ data class SilentChatMetaEntity(
     val customTitle: String = "",
     val chatPhone: String = "",
     val chatBio: String = "",
+    val avatarPath: String = "",
     val isGroup: Boolean = false,
     val isPinned: Boolean = false,
     val pinnedAt: Long = 0L,

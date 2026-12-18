@@ -45,6 +45,19 @@ class Client(
         return "msg_" + UUID.randomUUID().toString()
     }
 
+    fun sendTextReply(
+        target: String,
+        text: String,
+        quotedMsgId: String,
+        quotedParticipant: String,
+        quotedText: String
+    ): String {
+        return "msg_reply_" + UUID.randomUUID().toString()
+    }
+
+    fun sendReaction(chat: String, sender: String, targetMsgId: String, emoji: String) {
+    }
+
     fun editText(target: String, messageId: String, text: String) {
         // Stub edit message
     }
@@ -84,6 +97,10 @@ class Client(
     fun getDisplayName(jid: String): String = ""
 
     fun getBio(jid: String): String = ""
+
+    fun getContactsJSON(): String = "[]"
+
+    fun downloadProfilePicture(jid: String, destPath: String, preview: Boolean): String = ""
 
     fun resolvePhone(jid: String): String {
         val trimmed = jid.trim()

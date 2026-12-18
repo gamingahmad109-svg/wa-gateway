@@ -50,6 +50,38 @@ interface SilentMessageDao {
     @Query("UPDATE silent_messages SET localMediaPath = :localPath WHERE id = :messageId")
     suspend fun updateLocalMediaPath(messageId: String, localPath: String)
 
+    @Query("SELECT * FROM silent_messages WHERE id = :messageId LIMIT 1")
+    suspend fun findById(messageId: String): SilentMessageEntity?
+
+    @Query("SELECT * FROM silent_messages WHERE chatJid = :chatJid AND whatsappMessageId = :whatsappMessageId LIMIT 1")
+    suspend fun findByWhatsappMessageId(chatJid: String, whatsappMessageId: String): SilentMessageEntity?
+
+    @Query(
+        "UPDATE silent_messages SET isDeletedBySender = 1, deletedAt = :deletedAt " +
+            "WHERE chatJid = :chatJid AND whatsappMessageId = :whatsappMessageId"
+    )
+    suspend fun markDeletedBySender(chatJid: String, whatsappMessageId: String, deletedAt: Long)
+
+    @Query(
+        "UPDATE silent_messages SET content = :newContent, isEdited = 1, editedAt = :editedAt, " +
+            "editHistoryJson = :editHistoryJson WHERE id = :messageId"
+    )
+    suspend fun applyMessageEdit(
+        messageId: String,
+        newContent: String,
+        editedAt: Long,
+        editHistoryJson: String
+    )
+
+    @Query("UPDATE silent_messages SET reactionsJson = :reactionsJson WHERE id = :messageId")
+    suspend fun updateReactions(messageId: String, reactionsJson: String)
+
+    @Query(
+        "UPDATE silent_messages SET callStatus = :callStatus " +
+            "WHERE mediaType = 'call' AND (whatsappMessageId = :callId OR (chatJid = :chatJid AND callStatus = 'incoming'))"
+    )
+    suspend fun updateCallStatus(chatJid: String, callId: String, callStatus: String)
+
     @Query("SELECT COUNT(*) FROM silent_messages WHERE isOutgoing = 0 AND isReadLocally = 0")
     fun countLocalUnreadFlow(): Flow<Int>
 

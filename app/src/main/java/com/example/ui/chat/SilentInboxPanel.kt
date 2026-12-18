@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -12,6 +13,8 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -34,26 +37,34 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.CallMissed
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Group
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.MarkChatUnread
@@ -99,10 +110,12 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.agent.storage.entity.SilentMessageEntity
@@ -112,6 +125,7 @@ import com.example.ui.theme.AgentWhatsAppGreen
 import com.example.wagateway.SilentConversationSummary
 import com.example.wagateway.SilentInboxFilter
 import com.example.wagateway.SilentInboxLogic
+import com.example.wagateway.WaContactItem
 import com.example.wagateway.WaGatewayViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -120,6 +134,7 @@ import java.util.Date
 import java.util.Locale
 
 private val WhatsAppBlueTick = Color(0xFF38BDF8)
+private val QuickReactionEmojis = listOf("👍", "❤️", "😂", "😮", "😢", "🙏")
 
 @Composable
 fun SilentInboxPanel(
@@ -154,6 +169,8 @@ private fun SilentInboxListView(
     val searchQuery by viewModel.silentSearchQuery.collectAsState()
     val statusMessage by viewModel.silentStatusMessage.collectAsState()
     val downloadConfig by viewModel.silentDownloadConfig.collectAsState()
+    val syncedContacts by viewModel.syncedContacts.collectAsState()
+    val isRefreshingContacts by viewModel.isRefreshingContacts.collectAsState()
 
     var showMenu by remember { mutableStateOf(false) }
     var showClearAllDialog by remember { mutableStateOf(false) }
@@ -186,8 +203,16 @@ private fun SilentInboxListView(
     }
 
     if (showNewChatDialog) {
+        LaunchedEffect(Unit) {
+            if (syncedContacts.isEmpty() && isConnected) {
+                viewModel.refreshContacts()
+            }
+        }
         StartNewChatDialog(
             isConnected = isConnected,
+            contacts = syncedContacts,
+            isRefreshingContacts = isRefreshingContacts,
+            onRefreshContacts = { viewModel.refreshContacts() },
             onDismiss = { showNewChatDialog = false },
             onConfirm = { phone, initialMsg ->
                 showNewChatDialog = false
@@ -661,6 +686,9 @@ private fun SilentInboxListView(
 @Composable
 private fun StartNewChatDialog(
     isConnected: Boolean,
+    contacts: List<WaContactItem>,
+    isRefreshingContacts: Boolean,
+    onRefreshContacts: () -> Unit,
     onDismiss: () -> Unit,
     onConfirm: (phoneOrJid: String, initialMessage: String) -> Unit
 ) {
@@ -669,20 +697,59 @@ private fun StartNewChatDialog(
     val normalizedPreview = remember(targetInput) {
         SilentInboxLogic.normalizeTargetJid(targetInput)
     }
+    val filteredContacts = remember(contacts, targetInput) {
+        val q = targetInput.trim().lowercase()
+        val digits = q.filter { it.isDigit() }
+        val intlDigits = if (digits.startsWith("0") && digits.length >= 4) "62" + digits.substring(1) else digits
+        if (q.isEmpty()) {
+            contacts.take(40)
+        } else {
+            contacts.filter { c ->
+                c.name.lowercase().contains(q) ||
+                    c.businessName.lowercase().contains(q) ||
+                    c.phone.contains(digits) ||
+                    (intlDigits.isNotEmpty() && c.phone.contains(intlDigits)) ||
+                    c.jid.lowercase().contains(q)
+            }.take(40)
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(
-                text = "Mulai Chat WhatsApp Baru",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Mulai Chat WhatsApp Baru",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(
+                    onClick = onRefreshContacts,
+                    enabled = isConnected && !isRefreshingContacts,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    if (isRefreshingContacts) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Muat ulang kontak WhatsApp",
+                            modifier = Modifier.size(18.dp),
+                            tint = AgentSilentIndigo
+                        )
+                    }
+                }
+            }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "Masukkan nomor HP (contoh: 081234567890 atau +6281234567890) atau JID untuk langsung memulai chat.",
+                    text = "Pilih dari kontak WhatsApp atau ketik nomor HP / nama untuk mencari.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -690,17 +757,83 @@ private fun StartNewChatDialog(
                 OutlinedTextField(
                     value = targetInput,
                     onValueChange = { targetInput = it },
-                    label = { Text("Nomor WhatsApp / JID") },
-                    placeholder = { Text("081234567890") },
+                    label = { Text("Cari kontak / Nomor WA / JID") },
+                    placeholder = { Text("Nama kontak atau 081234567890") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Phone,
+                        keyboardType = KeyboardType.Text,
                         imeAction = ImeAction.Next
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("new_chat_phone_input")
                 )
+
+                if (filteredContacts.isNotEmpty()) {
+                    Text(
+                        text = "Kontak Tersinkron (${filteredContacts.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AgentSilentIndigo
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 190.dp)
+                    ) {
+                        LazyColumn(contentPadding = PaddingValues(vertical = 4.dp)) {
+                            items(filteredContacts, key = { it.jid }) { contact ->
+                                val isPicked = normalizedPreview == contact.jid
+                                val formattedPhone = SilentInboxLogic.formatInternationalPhone(contact.phone)
+                                    .ifBlank { SilentInboxLogic.formatInternationalPhone(contact.jid) }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(
+                                            if (isPicked) AgentSilentIndigo.copy(alpha = 0.14f) else Color.Transparent
+                                        )
+                                        .clickable { targetInput = contact.jid }
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    SilentAvatar(
+                                        avatarPath = contact.avatarPath,
+                                        isGroup = false,
+                                        isSelected = isPicked,
+                                        size = 34.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = contact.name.ifBlank { formattedPhone.ifBlank { contact.jid } },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (formattedPhone.isNotBlank()) {
+                                            Text(
+                                                text = formattedPhone,
+                                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (contacts.isEmpty() && isConnected && !isRefreshingContacts) {
+                    Text(
+                        text = "Belum ada daftar kontak lokal — ketuk ikon muat ulang atau ketik nomor manual.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
 
                 if (normalizedPreview != null) {
                     val formatted = SilentInboxLogic.formatInternationalPhone(normalizedPreview)
@@ -710,9 +843,9 @@ private fun StartNewChatDialog(
                         style = MaterialTheme.typography.labelSmall,
                         color = AgentWhatsAppGreen
                     )
-                } else if (targetInput.isNotBlank()) {
+                } else if (targetInput.isNotBlank() && filteredContacts.isEmpty()) {
                     Text(
-                        text = "Format nomor belum valid (minimal 7 digit, tidak boleh status/channel).",
+                        text = "Ketik nomor valid (minimal 7 digit) atau pilih kontak di atas.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -749,6 +882,58 @@ private fun StartNewChatDialog(
     )
 }
 
+@Composable
+private fun SilentAvatar(
+    avatarPath: String,
+    isGroup: Boolean,
+    isSelected: Boolean = false,
+    size: Dp = 44.dp
+) {
+    val context = LocalContext.current
+    val avatarBitmap by produceState<Bitmap?>(initialValue = null, key1 = avatarPath) {
+        value = if (avatarPath.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                SilentMediaUriHelper.loadPreviewBitmap(context, avatarPath, maxDim = 256)
+            }
+        } else {
+            null
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(
+                if (isSelected) AgentSilentIndigo
+                else if (isGroup) MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
+                else AgentSilentIndigo.copy(alpha = 0.14f)
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        when {
+            isSelected -> Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = null,
+                tint = Color.White,
+                modifier = Modifier.size(size * 0.5f)
+            )
+            avatarBitmap != null -> Image(
+                bitmap = avatarBitmap!!.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            else -> Icon(
+                imageVector = if (isGroup) Icons.Default.Group else Icons.Default.Person,
+                contentDescription = null,
+                tint = if (isGroup) MaterialTheme.colorScheme.secondary else AgentSilentIndigo,
+                modifier = Modifier.size(size * 0.5f)
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SilentConversationRow(
@@ -783,33 +968,12 @@ private fun SilentConversationRow(
             )
         }
 
-        // Avatar
-        Box(
-            modifier = Modifier
-                .size(44.dp)
-                .clip(CircleShape)
-                .background(
-                    if (isSelected) AgentSilentIndigo
-                    else if (summary.isGroup) MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
-                    else AgentSilentIndigo.copy(alpha = 0.14f)
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = when {
-                    isSelected -> Icons.Default.Check
-                    summary.isGroup -> Icons.Default.Group
-                    else -> Icons.Default.Person
-                },
-                contentDescription = null,
-                tint = when {
-                    isSelected -> Color.White
-                    summary.isGroup -> MaterialTheme.colorScheme.secondary
-                    else -> AgentSilentIndigo
-                },
-                modifier = Modifier.size(22.dp)
-            )
-        }
+        SilentAvatar(
+            avatarPath = summary.avatarPath,
+            isGroup = summary.isGroup,
+            isSelected = isSelected,
+            size = 44.dp
+        )
 
         Spacer(modifier = Modifier.width(12.dp))
 
@@ -939,11 +1103,13 @@ private fun SilentThreadView(
     val downloadingIds by viewModel.downloadingSilentMediaIds.collectAsState()
     val statusMessage by viewModel.silentStatusMessage.collectAsState()
     val downloadConfig by viewModel.silentDownloadConfig.collectAsState()
+    val replyingTo by viewModel.replyingToMessage.collectAsState()
 
     val currentSummary = remember(conversations, chatJid) {
         conversations.find { it.chatJid == chatJid }
     }
     val isPinned = currentSummary?.isPinned == true
+    val avatarPath = currentSummary?.avatarPath.orEmpty()
 
     val isGroup = remember(chatJid, messages) {
         chatJid.endsWith("@g.us") || messages.any { it.isGroup }
@@ -963,13 +1129,17 @@ private fun SilentThreadView(
     val displayPhone = identity.displayPhone
     val displayBio = identity.displayBio
     val pendingReceiptCount = remember(messages) {
-        messages.count { !it.isOutgoing && !it.readReceiptSent && it.whatsappMessageId.isNotBlank() }
+        messages.count {
+            !it.isOutgoing && !it.readReceiptSent && it.whatsappMessageId.isNotBlank() &&
+                it.mediaType != SilentMessageEntity.MEDIA_TYPE_CALL
+        }
     }
 
     val listState = rememberLazyListState()
     val clipboardManager = LocalClipboardManager.current
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showProfileDialog by remember { mutableStateOf(false) }
+    var editHistoryTarget by remember { mutableStateOf<SilentMessageEntity?>(null) }
 
     // Outgoing media attachment states
     var pendingPickerType by remember { mutableStateOf<String?>(null) }
@@ -1015,17 +1185,20 @@ private fun SilentThreadView(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Column {
-                        Text(
-                            text = if (isGroup) "Nama Grup" else "Nama Profil / Kontak",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = displayTitle,
-                            style = MaterialTheme.typography.bodyLarge,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        SilentAvatar(avatarPath = avatarPath, isGroup = isGroup, size = 54.dp)
+                        Column {
+                            Text(
+                                text = if (isGroup) "Nama Grup" else "Nama Profil / Kontak",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = displayTitle,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
 
                     if (!isGroup && copyablePhone.isNotBlank()) {
@@ -1115,6 +1288,71 @@ private fun SilentThreadView(
         )
     }
 
+    if (editHistoryTarget != null) {
+        val targetMsg = editHistoryTarget!!
+        val historyEntries = remember(targetMsg.editHistoryJson) {
+            SilentInboxLogic.parseEditHistory(targetMsg.editHistoryJson)
+        }
+        AlertDialog(
+            onDismissRequest = { editHistoryTarget = null },
+            title = {
+                Text(
+                    text = "Riwayat Edit Pesan",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Surface(
+                        color = AgentSilentIndigo.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text(
+                                text = "Versi Terbaru · ${formatEditTime(targetMsg.editedAt.takeIf { it > 0L } ?: targetMsg.timestamp)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = AgentSilentIndigo
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = targetMsg.content.ifBlank { "(Kosong)" },
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                    historyEntries.reversed().forEachIndexed { idx, entry ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Text(
+                                    text = "Versi Sebelumnya #${historyEntries.size - idx} · ${formatEditTime(entry.timestamp)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = entry.text.ifBlank { "(Kosong)" },
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { editHistoryTarget = null }) {
+                    Text("Tutup")
+                }
+            }
+        )
+    }
+
     Column(modifier = modifier.fillMaxSize()) {
         // Thread Header
         Surface(
@@ -1143,23 +1381,11 @@ private fun SilentThreadView(
                         .padding(horizontal = 4.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (isGroup) MaterialTheme.colorScheme.secondary.copy(alpha = 0.14f)
-                                else AgentSilentIndigo.copy(alpha = 0.14f)
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isGroup) Icons.Default.Group else Icons.Default.Person,
-                            contentDescription = null,
-                            tint = if (isGroup) MaterialTheme.colorScheme.secondary else AgentSilentIndigo,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
+                    SilentAvatar(
+                        avatarPath = avatarPath,
+                        isGroup = isGroup,
+                        size = 36.dp
+                    )
 
                     Spacer(modifier = Modifier.width(10.dp))
 
@@ -1312,6 +1538,10 @@ private fun SilentThreadView(
                         canDownloadMedia = msg.localMediaPath.isNotBlank() || viewModel.hasDownloadableSilentMedia(msg.id),
                         downloadLocationLabel = downloadConfig.describeTarget(),
                         onDownloadMedia = { viewModel.downloadSilentMedia(msg) },
+                        onExportMedia = { viewModel.exportSilentMediaToDownloads(msg) },
+                        onReplyTo = { viewModel.setReplyingTo(msg) },
+                        onSendReaction = { emoji -> viewModel.sendSilentReaction(msg, emoji) },
+                        onShowEditHistory = { editHistoryTarget = msg },
                         onCopyText = {
                             val copyable = msg.content.ifBlank { SilentInboxLogic.formatMessagePreview(msg) }
                             clipboardManager.setText(AnnotatedString(copyable))
@@ -1338,6 +1568,63 @@ private fun SilentThreadView(
                         color = AgentSilentIndigo,
                         modifier = Modifier.padding(start = 4.dp, bottom = 6.dp)
                     )
+                }
+
+                // Quoted Reply Banner when user chooses "Balas" on a message bubble
+                if (replyingTo != null) {
+                    val target = replyingTo!!
+                    val targetName = if (target.isOutgoing) {
+                        "Anda"
+                    } else {
+                        SilentInboxLogic.formatSenderLabel(target.senderName, target.senderPhone, target.senderJid)
+                    }
+                    Surface(
+                        color = AgentSilentIndigo.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.dp)
+                                    .height(30.dp)
+                                    .background(AgentSilentIndigo, RoundedCornerShape(2.dp))
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Membalas $targetName",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = AgentSilentIndigo
+                                )
+                                Text(
+                                    text = target.content.ifBlank { SilentInboxLogic.formatMessagePreview(target) },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(
+                                onClick = { viewModel.clearReplyingTo() },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Batalkan kutipan balasan",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // Staged Media Attachment Preview Strip
@@ -1576,6 +1863,7 @@ private fun SilentThreadView(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun SilentMessageBubble(
     message: SilentMessageEntity,
@@ -1584,11 +1872,81 @@ private fun SilentMessageBubble(
     canDownloadMedia: Boolean,
     downloadLocationLabel: String,
     onDownloadMedia: () -> Unit,
+    onExportMedia: () -> Unit,
+    onReplyTo: () -> Unit,
+    onSendReaction: (String) -> Unit,
+    onShowEditHistory: () -> Unit,
     onCopyText: () -> Unit
 ) {
-    val isOutgoing = message.isOutgoing
     val timeText = remember(message.timestamp) {
         SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(message.timestamp))
+    }
+
+    // Dedicated Call Log Card inside chat timeline
+    if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_CALL) {
+        val isMissed = message.callStatus.equals("missed", ignoreCase = true)
+        val isVideo = message.callType.equals("video", ignoreCase = true)
+        val callTint = if (isMissed) MaterialTheme.colorScheme.error else AgentWhatsAppGreen
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = callTint.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, callTint.copy(alpha = 0.30f)),
+                modifier = Modifier.widthIn(max = 310.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = when {
+                            isMissed -> Icons.Default.CallMissed
+                            isVideo -> Icons.Default.Videocam
+                            else -> Icons.Default.Call
+                        },
+                        contentDescription = null,
+                        tint = callTint,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = SilentInboxLogic.formatCallTitle(message.callType, message.callStatus),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = callTint
+                        )
+                        val callerSub = SilentInboxLogic.formatSenderLabel(
+                            message.senderName,
+                            message.senderPhone,
+                            message.senderJid
+                        )
+                        Text(
+                            text = "$callerSub · $timeText",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    val isOutgoing = message.isOutgoing
+    var showReactionBar by remember(message.id) { mutableStateOf(false) }
+    val reactionSummary = remember(message.reactionsJson) {
+        SilentInboxLogic.summarizeReactions(message.reactionsJson)
+    }
+    val myReactionEmoji = remember(message.reactionsJson) {
+        SilentInboxLogic.parseReactions(message.reactionsJson)
+            .firstOrNull { it.sender.equals("Me", ignoreCase = true) }?.emoji
+    }
+    val editHistory = remember(message.editHistoryJson) {
+        SilentInboxLogic.parseEditHistory(message.editHistoryJson)
     }
 
     Row(
@@ -1596,9 +1954,53 @@ private fun SilentMessageBubble(
         horizontalArrangement = if (isOutgoing) Arrangement.End else Arrangement.Start
     ) {
         Column(
-            modifier = Modifier.widthIn(max = 290.dp),
+            modifier = Modifier.widthIn(max = 296.dp),
             horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
         ) {
+            if (showReactionBar && message.whatsappMessageId.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 4.dp,
+                    shadowElevation = 3.dp,
+                    modifier = Modifier.padding(bottom = 4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        QuickReactionEmojis.forEach { emoji ->
+                            val selected = myReactionEmoji == emoji
+                            Text(
+                                text = emoji,
+                                fontSize = 17.sp,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (selected) AgentSilentIndigo.copy(alpha = 0.2f) else Color.Transparent
+                                    )
+                                    .clickable {
+                                        showReactionBar = false
+                                        onSendReaction(emoji)
+                                    }
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { showReactionBar = false },
+                            modifier = Modifier.size(22.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Tutup reaksi",
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
             Surface(
                 shape = RoundedCornerShape(
                     topStart = 16.dp,
@@ -1606,9 +2008,23 @@ private fun SilentMessageBubble(
                     bottomStart = if (isOutgoing) 16.dp else 4.dp,
                     bottomEnd = if (isOutgoing) 4.dp else 16.dp
                 ),
-                color = if (isOutgoing) MaterialTheme.colorScheme.primaryContainer
-                else MaterialTheme.colorScheme.surfaceVariant,
-                tonalElevation = 1.dp
+                color = when {
+                    message.isDeletedBySender -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+                    isOutgoing -> MaterialTheme.colorScheme.primaryContainer
+                    else -> MaterialTheme.colorScheme.surfaceVariant
+                },
+                border = if (message.isDeletedBySender) {
+                    BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+                } else null,
+                tonalElevation = 1.dp,
+                modifier = Modifier.combinedClickable(
+                    onClick = {},
+                    onLongClick = {
+                        if (message.whatsappMessageId.isNotBlank()) {
+                            showReactionBar = !showReactionBar
+                        }
+                    }
+                )
             ) {
                 Column(modifier = Modifier.padding(horizontal = 13.dp, vertical = 9.dp)) {
                     if (showSenderLabel) {
@@ -1625,6 +2041,83 @@ private fun SilentMessageBubble(
                         Spacer(modifier = Modifier.height(3.dp))
                     }
 
+                    // Anti-Delete banner preserving original deleted message locally
+                    if (message.isDeletedBySender) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.DeleteOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = "Dihapus pengirim · Pesan asli tersimpan",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+
+                    // Quoted Reply snippet block
+                    if (message.replyToMessageId.isNotBlank() || message.replyToPreview.isNotBlank()) {
+                        val quotedSenderTitle = when {
+                            message.replyToSender.equals("Me", ignoreCase = true) -> "Anda"
+                            message.replyToSender.isNotBlank() ->
+                                SilentInboxLogic.formatDisplayName(message.replyToSender, isGroup = false)
+                            else -> "Pesan dibalas"
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.dp)
+                                        .height(26.dp)
+                                        .background(AgentSilentIndigo, RoundedCornerShape(2.dp))
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Column {
+                                    Text(
+                                        text = quotedSenderTitle,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        fontWeight = FontWeight.Bold,
+                                        color = AgentSilentIndigo,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = message.replyToPreview.ifBlank { "Pesan" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Media attachment block when not plain text
                     if (message.mediaType != SilentMessageEntity.MEDIA_TYPE_TEXT) {
                         SilentMediaAttachmentCard(
@@ -1632,7 +2125,8 @@ private fun SilentMessageBubble(
                             isDownloading = isDownloadingMedia,
                             canDownload = canDownloadMedia,
                             downloadLocationLabel = downloadLocationLabel,
-                            onDownload = onDownloadMedia
+                            onDownload = onDownloadMedia,
+                            onExport = onExportMedia
                         )
                         if (message.content.isNotBlank()) {
                             Spacer(modifier = Modifier.height(6.dp))
@@ -1648,13 +2142,68 @@ private fun SilentMessageBubble(
                         )
                     }
 
+                    if (message.isEdited) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Surface(
+                            color = AgentSilentIndigo.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier.clickable(enabled = editHistory.isNotEmpty()) {
+                                onShowEditHistory()
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.History,
+                                    contentDescription = "Riwayat edit",
+                                    tint = AgentSilentIndigo,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Text(
+                                    text = if (editHistory.isNotEmpty()) {
+                                        "Diedit (${editHistory.size}x) · Lihat riwayat"
+                                    } else {
+                                        "Diedit"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = 10.sp,
+                                        fontStyle = FontStyle.Italic
+                                    ),
+                                    color = AgentSilentIndigo
+                                )
+                            }
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(4.dp))
 
                     Row(
                         modifier = Modifier.align(Alignment.End),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        if (message.whatsappMessageId.isNotBlank()) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Reply,
+                                contentDescription = "Balas kutip pesan ini",
+                                tint = AgentSilentIndigo.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .size(13.dp)
+                                    .clickable { onReplyTo() }
+                            )
+                            Icon(
+                                imageVector = Icons.Default.EmojiEmotions,
+                                contentDescription = "Beri reaksi emoji",
+                                tint = AgentSilentIndigo.copy(alpha = 0.85f),
+                                modifier = Modifier
+                                    .size(13.dp)
+                                    .clickable { showReactionBar = !showReactionBar }
+                            )
+                        }
+
                         if (!isOutgoing) {
                             if (!message.readReceiptSent) {
                                 Icon(
@@ -1697,6 +2246,36 @@ private fun SilentMessageBubble(
                     }
                 }
             }
+
+            if (reactionSummary.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.padding(top = 3.dp)
+                ) {
+                    reactionSummary.forEach { (emoji, count) ->
+                        val mine = myReactionEmoji == emoji
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (mine) AgentSilentIndigo.copy(alpha = 0.18f)
+                            else MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (mine) AgentSilentIndigo else MaterialTheme.colorScheme.outline.copy(alpha = 0.2f)
+                            ),
+                            modifier = Modifier.clickable(enabled = message.whatsappMessageId.isNotBlank()) {
+                                onSendReaction(emoji)
+                            }
+                        ) {
+                            Text(
+                                text = if (count > 1) "$emoji $count" else emoji,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1707,7 +2286,8 @@ private fun SilentMediaAttachmentCard(
     isDownloading: Boolean,
     canDownload: Boolean,
     downloadLocationLabel: String,
-    onDownload: () -> Unit
+    onDownload: () -> Unit,
+    onExport: () -> Unit
 ) {
     val context = LocalContext.current
     val hasLocalFile = remember(message.localMediaPath) {
@@ -1728,71 +2308,288 @@ private fun SilentMediaAttachmentCard(
     var showImageViewer by remember { mutableStateOf(false) }
     var showVideoPlayer by remember { mutableStateOf(false) }
 
-    // 1. In-app Image Preview + Fullscreen Viewer Dialog
-    if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_IMAGE && hasLocalFile) {
-        val bitmap by produceState<Bitmap?>(initialValue = null, key1 = message.localMediaPath) {
-            value = withContext(Dispatchers.IO) {
-                SilentMediaUriHelper.loadPreviewBitmap(context, message.localMediaPath)
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Highlight View-Once badge ("Sekali Lihat" preserved locally without blue ticks/view-once open receipt)
+        if (message.isViewOnce) {
+            Surface(
+                color = AgentSilentIndigo.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Visibility,
+                        contentDescription = null,
+                        tint = AgentSilentIndigo,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = if (hasLocalFile) {
+                            "Sekali Lihat · Tersimpan Lokal (Bisa dibuka berulang)"
+                        } else {
+                            "Pesan Sekali Lihat (Unduh lokal tanpa centang biru)"
+                        },
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        fontWeight = FontWeight.SemiBold,
+                        color = AgentSilentIndigo
+                    )
+                }
             }
         }
 
-        if (bitmap != null) {
-            if (showImageViewer) {
-                InAppImageViewerDialog(
-                    bitmap = bitmap!!,
-                    pathOrUri = message.localMediaPath,
-                    caption = message.content,
-                    mimeType = message.mimeType,
-                    onDismiss = { showImageViewer = false }
-                )
+        // 0. Sticker Preview + Save Button
+        if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_STICKER && hasLocalFile) {
+            val bitmap by produceState<Bitmap?>(initialValue = null, key1 = message.localMediaPath) {
+                value = withContext(Dispatchers.IO) {
+                    SilentMediaUriHelper.loadPreviewBitmap(context, message.localMediaPath, maxDim = 512)
+                }
             }
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Image(
-                    bitmap = bitmap!!.asImageBitmap(),
-                    contentDescription = message.content.ifBlank { "Foto" },
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 220.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { showImageViewer = true }
-                )
-                Text(
-                    text = "Ketuk foto untuk memperbesar · ${localDisplayName.ifBlank { "Tersimpan" }}",
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+            if (bitmap != null) {
+                if (showImageViewer) {
+                    InAppImageViewerDialog(
+                        bitmap = bitmap!!,
+                        pathOrUri = message.localMediaPath,
+                        caption = "Stiker WhatsApp",
+                        mimeType = message.mimeType,
+                        onDismiss = { showImageViewer = false }
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Image(
+                        bitmap = bitmap!!.asImageBitmap(),
+                        contentDescription = "Stiker WhatsApp",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .size(136.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showImageViewer = true }
+                    )
+                    OutlinedButton(
+                        onClick = onExport,
+                        enabled = !isDownloading,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Save,
+                            contentDescription = null,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Simpan Stiker", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp))
+                    }
+                }
+                return@Column
             }
-            return
         }
-    }
 
-    // 2. Inline Audio / Voice Note Player directly inside chat bubble
-    if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_AUDIO && hasLocalFile) {
-        InAppAudioPlayer(
-            pathOrUri = message.localMediaPath,
-            mimeType = message.mimeType,
-            title = localDisplayName.ifBlank { "Voice Note / Audio" }
-        )
-        return
-    }
+        // 1. In-app Image Preview + Fullscreen Viewer Dialog (+ View-Once controls)
+        if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_IMAGE && hasLocalFile) {
+            val bitmap by produceState<Bitmap?>(initialValue = null, key1 = message.localMediaPath) {
+                value = withContext(Dispatchers.IO) {
+                    SilentMediaUriHelper.loadPreviewBitmap(context, message.localMediaPath)
+                }
+            }
 
-    // 3. Video Card with In-App Video Player Dialog
-    if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_VIDEO && hasLocalFile) {
-        if (showVideoPlayer) {
-            InAppVideoPlayerDialog(
+            if (bitmap != null) {
+                if (showImageViewer) {
+                    InAppImageViewerDialog(
+                        bitmap = bitmap!!,
+                        pathOrUri = message.localMediaPath,
+                        caption = message.content,
+                        mimeType = message.mimeType,
+                        onDismiss = { showImageViewer = false }
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Image(
+                        bitmap = bitmap!!.asImageBitmap(),
+                        contentDescription = message.content.ifBlank { "Foto" },
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showImageViewer = true }
+                    )
+                    if (message.isViewOnce) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = { showImageViewer = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Visibility,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Buka Foto", style = MaterialTheme.typography.labelSmall)
+                            }
+                            OutlinedButton(
+                                onClick = onExport,
+                                enabled = !isDownloading,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Save,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Simpan", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "Ketuk foto untuk memperbesar · ${localDisplayName.ifBlank { "Tersimpan" }}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                return@Column
+            }
+        }
+
+        // 2. Inline Audio / Voice Note Player directly inside chat bubble
+        if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_AUDIO && hasLocalFile) {
+            InAppAudioPlayer(
                 pathOrUri = message.localMediaPath,
-                title = localDisplayName.ifBlank { "Video" },
                 mimeType = message.mimeType,
-                onDismiss = { showVideoPlayer = false }
+                title = localDisplayName.ifBlank { "Voice Note / Audio" }
             )
+            if (message.isViewOnce) {
+                OutlinedButton(
+                    onClick = onExport,
+                    enabled = !isDownloading,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Icon(imageVector = Icons.Default.Save, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Simpan Permanen", style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp))
+                }
+            }
+            return@Column
         }
+
+        // 3. Video Card with In-App Video Player Dialog
+        if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_VIDEO && hasLocalFile) {
+            if (showVideoPlayer) {
+                InAppVideoPlayerDialog(
+                    pathOrUri = message.localMediaPath,
+                    title = localDisplayName.ifBlank { "Video" },
+                    mimeType = message.mimeType,
+                    onDismiss = { showVideoPlayer = false }
+                )
+            }
+            Card(
+                shape = RoundedCornerShape(10.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Videocam,
+                            contentDescription = null,
+                            tint = AgentSilentIndigo,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = localDisplayName.ifBlank { "Video" },
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Tersimpan lokal · Siap diputar di dalam app",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = AgentWhatsAppGreen
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { showVideoPlayer = true },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier.height(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Putar Video", style = MaterialTheme.typography.labelSmall)
+                        }
+                        if (message.isViewOnce) {
+                            OutlinedButton(
+                                onClick = onExport,
+                                enabled = !isDownloading,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Save,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Simpan", style = MaterialTheme.typography.labelSmall)
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = {
+                                    SilentMediaUriHelper.openExternal(context, message.localMediaPath, message.mimeType)
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(32.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Buka Eksternal", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            }
+            return@Column
+        }
+
+        val (icon, label) = when (message.mediaType) {
+            SilentMessageEntity.MEDIA_TYPE_IMAGE -> Icons.Default.Image to "Foto"
+            SilentMessageEntity.MEDIA_TYPE_STICKER -> Icons.Default.EmojiEmotions to "Stiker"
+            SilentMessageEntity.MEDIA_TYPE_AUDIO -> Icons.Default.GraphicEq to "Voice Note / Audio"
+            SilentMessageEntity.MEDIA_TYPE_VIDEO -> Icons.Default.Videocam to "Video"
+            else -> Icons.Default.Description to (message.fileName.ifBlank { "Dokumen" })
+        }
+
         Card(
             shape = RoundedCornerShape(10.dp),
             colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f)
+                containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f)
             ),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -1802,7 +2599,7 @@ private fun SilentMediaAttachmentCard(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = Icons.Default.Videocam,
+                        imageVector = icon,
                         contentDescription = null,
                         tint = AgentSilentIndigo,
                         modifier = Modifier.size(18.dp)
@@ -1810,155 +2607,80 @@ private fun SilentMediaAttachmentCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = localDisplayName.ifBlank { "Video" },
+                            text = localDisplayName.ifBlank { label },
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = "Tersimpan lokal · Siap diputar di dalam app",
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = AgentWhatsAppGreen
-                        )
+                        if (message.mimeType.isNotBlank()) {
+                            Text(
+                                text = message.mimeType,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { showVideoPlayer = true },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Putar Video", style = MaterialTheme.typography.labelSmall)
-                    }
+
+                if (hasLocalFile) {
+                    Text(
+                        text = "Tersimpan di $downloadLocationLabel: $localDisplayName",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AgentWhatsAppGreen,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     OutlinedButton(
                         onClick = {
                             SilentMediaUriHelper.openExternal(context, message.localMediaPath, message.mimeType)
                         },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp)
+                        modifier = Modifier.height(30.dp)
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.OpenInNew,
                             contentDescription = null,
                             modifier = Modifier.size(14.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Buka Eksternal", style = MaterialTheme.typography.labelSmall)
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("Buka Dokumen", style = MaterialTheme.typography.labelSmall)
                     }
-                }
-            }
-        }
-        return
-    }
-
-    val (icon, label) = when (message.mediaType) {
-        SilentMessageEntity.MEDIA_TYPE_IMAGE -> Icons.Default.Image to "Foto"
-        SilentMessageEntity.MEDIA_TYPE_AUDIO -> Icons.Default.GraphicEq to "Voice Note / Audio"
-        SilentMessageEntity.MEDIA_TYPE_VIDEO -> Icons.Default.Videocam to "Video"
-        else -> Icons.Default.Description to (message.fileName.ifBlank { "Dokumen" })
-    }
-
-    Card(
-        shape = RoundedCornerShape(10.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f)
-        ),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = AgentSilentIndigo,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
+                } else if (canDownload) {
+                    OutlinedButton(
+                        onClick = onDownload,
+                        enabled = !isDownloading,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AgentSilentIndigo),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        if (isDownloading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = AgentSilentIndigo
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Mengunduh ke $downloadLocationLabel...", style = MaterialTheme.typography.labelSmall)
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Unduh Lokal (Tanpa Centang Biru)", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                } else {
                     Text(
-                        text = localDisplayName.ifBlank { label },
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        text = "Payload media tidak tersedia atau telah dihapus dari perangkat.",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (message.mimeType.isNotBlank()) {
-                        Text(
-                            text = message.mimeType,
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
                 }
-            }
-
-            if (hasLocalFile) {
-                Text(
-                    text = "Tersimpan di $downloadLocationLabel: $localDisplayName",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = AgentWhatsAppGreen,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                OutlinedButton(
-                    onClick = {
-                        SilentMediaUriHelper.openExternal(context, message.localMediaPath, message.mimeType)
-                    },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(30.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text("Buka Dokumen", style = MaterialTheme.typography.labelSmall)
-                }
-            } else if (canDownload) {
-                OutlinedButton(
-                    onClick = onDownload,
-                    enabled = !isDownloading,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = AgentSilentIndigo),
-                    modifier = Modifier.height(32.dp)
-                ) {
-                    if (isDownloading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(14.dp),
-                            strokeWidth = 2.dp,
-                            color = AgentSilentIndigo
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Mengunduh ke $downloadLocationLabel...", style = MaterialTheme.typography.labelSmall)
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.Download,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Unduh Lokal (Tanpa Centang Biru)", style = MaterialTheme.typography.labelSmall)
-                    }
-                }
-            } else {
-                Text(
-                    text = "Payload media tidak tersedia atau telah dihapus dari perangkat.",
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
         }
     }
@@ -2006,4 +2728,9 @@ private fun formatConversationTime(timestampMs: Long): String {
     val diff = now - timestampMs
     val pattern = if (diff < 24L * 60L * 60L * 1000L) "HH:mm" else "dd MMM"
     return SimpleDateFormat(pattern, Locale.getDefault()).format(Date(timestampMs))
+}
+
+private fun formatEditTime(timestampMs: Long): String {
+    if (timestampMs <= 0L) return "-"
+    return SimpleDateFormat("dd MMM, HH:mm", Locale.getDefault()).format(Date(timestampMs))
 }

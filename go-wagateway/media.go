@@ -221,9 +221,45 @@ func (c *Client) SendVideo(target string, data []byte, mimetype string, caption 
 	return string(sendResp.ID), nil
 }
 
+func extractDownloadable(msg *waE2E.Message) whatsmeow.DownloadableMessage {
+	current := msg
+	for i := 0; i < 4 && current != nil; i++ {
+		if vo := current.GetViewOnceMessage(); vo != nil && vo.GetMessage() != nil {
+			current = vo.GetMessage()
+			continue
+		}
+		if vo2 := current.GetViewOnceMessageV2(); vo2 != nil && vo2.GetMessage() != nil {
+			current = vo2.GetMessage()
+			continue
+		}
+		if voExt := current.GetViewOnceMessageV2Extension(); voExt != nil && voExt.GetMessage() != nil {
+			current = voExt.GetMessage()
+			continue
+		}
+		break
+	}
+	if current == nil {
+		return nil
+	}
+	switch {
+	case current.GetImageMessage() != nil:
+		return current.GetImageMessage()
+	case current.GetAudioMessage() != nil:
+		return current.GetAudioMessage()
+	case current.GetVideoMessage() != nil:
+		return current.GetVideoMessage()
+	case current.GetDocumentMessage() != nil:
+		return current.GetDocumentMessage()
+	case current.GetStickerMessage() != nil:
+		return current.GetStickerMessage()
+	default:
+		return nil
+	}
+}
+
 // DownloadMedia downloads and decrypts the attachment of a received media message.
 // mediaMessageProto is the marshalled waE2E.ImageMessage / AudioMessage /
-// VideoMessage / DocumentMessage the Kotlin side got through OnMedia.
+// VideoMessage / DocumentMessage / StickerMessage the Kotlin side got through OnMedia.
 func (c *Client) DownloadMedia(mediaMessageProto []byte) ([]byte, error) {
 	cli := c.cli
 	if cli == nil {
@@ -238,21 +274,15 @@ func (c *Client) DownloadMedia(mediaMessageProto []byte) ([]byte, error) {
 		return nil, fmt.Errorf("invalid media payload: %w", err)
 	}
 
+	downloadable := extractDownloadable(&msg)
+	if downloadable == nil {
+		return nil, errors.New("no downloadable media found in payload")
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	switch {
-	case msg.GetImageMessage() != nil:
-		return cli.Download(ctx, msg.GetImageMessage())
-	case msg.GetAudioMessage() != nil:
-		return cli.Download(ctx, msg.GetAudioMessage())
-	case msg.GetVideoMessage() != nil:
-		return cli.Download(ctx, msg.GetVideoMessage())
-	case msg.GetDocumentMessage() != nil:
-		return cli.Download(ctx, msg.GetDocumentMessage())
-	default:
-		return nil, errors.New("no downloadable media found in payload")
-	}
+	return cli.Download(ctx, downloadable)
 }
 
 // DownloadMediaToFile streams and decrypts the attachment directly into destPath,
@@ -274,17 +304,8 @@ func (c *Client) DownloadMediaToFile(mediaMessageProto []byte, destPath string) 
 		return fmt.Errorf("invalid media payload: %w", err)
 	}
 
-	var downloadable whatsmeow.DownloadableMessage
-	switch {
-	case msg.GetImageMessage() != nil:
-		downloadable = msg.GetImageMessage()
-	case msg.GetAudioMessage() != nil:
-		downloadable = msg.GetAudioMessage()
-	case msg.GetVideoMessage() != nil:
-		downloadable = msg.GetVideoMessage()
-	case msg.GetDocumentMessage() != nil:
-		downloadable = msg.GetDocumentMessage()
-	default:
+	downloadable := extractDownloadable(&msg)
+	if downloadable == nil {
 		return errors.New("no downloadable media found in payload")
 	}
 

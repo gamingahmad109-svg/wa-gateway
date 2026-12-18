@@ -66,6 +66,13 @@ interface SilentMediaStore {
         mimeType: String,
         mediaType: String
     ): Result<String>
+
+    suspend fun exportToDownloads(
+        sourcePathOrUri: String,
+        fileName: String,
+        mimeType: String,
+        mediaType: String
+    ): Result<String>
 }
 
 /** Simple directory-backed store used by pure JVM unit tests and as internal fallback. */
@@ -115,6 +122,30 @@ class LocalDirMediaStore(private val mediaDir: File) : SilentMediaStore {
             if (!mediaDir.exists()) mediaDir.mkdirs()
             val outFile = File(mediaDir, fileName)
             outFile.writeBytes(bytes)
+            Result.success(outFile.absolutePath)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun exportToDownloads(
+        sourcePathOrUri: String,
+        fileName: String,
+        mimeType: String,
+        mediaType: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val src = File(sourcePathOrUri)
+            if (!src.exists() || src.length() == 0L) {
+                return@withContext Result.failure(IllegalStateException("File sumber tidak ditemukan."))
+            }
+            val exportDir = File(mediaDir, "exports").apply { mkdirs() }
+            val outFile = File(exportDir, fileName)
+            FileInputStream(src).use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            }
             Result.success(outFile.absolutePath)
         } catch (e: Exception) {
             Result.failure(e)
@@ -293,6 +324,51 @@ class AndroidSilentMediaStore(context: Context) : SilentMediaStore {
         }
     }
 
+    override suspend fun exportToDownloads(
+        sourcePathOrUri: String,
+        fileName: String,
+        mimeType: String,
+        mediaType: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        if (sourcePathOrUri.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Lokasi media kosong."))
+        }
+        val effectiveMime = mimeType.substringBefore(';').trim().ifBlank { defaultMimeFor(mediaType) }
+        val tempDir = File(appContext.cacheDir, "silent_media_export_tmp").apply { mkdirs() }
+        val tempFile = File(tempDir, "exp_${System.nanoTime()}_$fileName")
+        try {
+            if (sourcePathOrUri.startsWith("content://")) {
+                val uri = Uri.parse(sourcePathOrUri)
+                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                } ?: return@withContext Result.failure(IllegalStateException("Gagal membaca file media."))
+            } else {
+                val src = File(sourcePathOrUri)
+                if (!src.exists() || src.length() == 0L) {
+                    return@withContext Result.failure(IllegalStateException("File media tidak ditemukan."))
+                }
+                FileInputStream(src).use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                }
+            }
+
+            val current = _config.value
+            if (current.mode == DownloadLocationMode.CUSTOM_SAF_FOLDER && current.customTreeUri.isNotBlank()) {
+                val safRes = writeTempFileToSafTree(tempFile, current.customTreeUri, fileName, effectiveMime)
+                if (safRes.isSuccess) return@withContext safRes
+            }
+            writeTempFileToPublicDownloads(tempFile, fileName, effectiveMime)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
     private fun writeTempFileToSafTree(
         tempFile: File,
         treeUriStr: String,
@@ -402,6 +478,7 @@ class AndroidSilentMediaStore(context: Context) : SilentMediaStore {
 
     private fun defaultMimeFor(mediaType: String): String = when (mediaType) {
         "image" -> "image/jpeg"
+        "sticker" -> "image/webp"
         "audio" -> "audio/ogg"
         "video" -> "video/mp4"
         else -> "application/octet-stream"

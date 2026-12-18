@@ -80,6 +80,60 @@ class SilentInboxRepositoryTest {
             }
         }
 
+        override suspend fun findById(messageId: String): SilentMessageEntity? =
+            rows.value.firstOrNull { it.id == messageId }
+
+        override suspend fun findByWhatsappMessageId(chatJid: String, whatsappMessageId: String): SilentMessageEntity? =
+            rows.value.firstOrNull { it.chatJid == chatJid && it.whatsappMessageId == whatsappMessageId }
+
+        override suspend fun markDeletedBySender(chatJid: String, whatsappMessageId: String, deletedAt: Long) {
+            rows.value = rows.value.map {
+                if (it.chatJid == chatJid && it.whatsappMessageId == whatsappMessageId) {
+                    it.copy(isDeletedBySender = true, deletedAt = deletedAt)
+                } else {
+                    it
+                }
+            }
+        }
+
+        override suspend fun applyMessageEdit(
+            messageId: String,
+            newContent: String,
+            editedAt: Long,
+            editHistoryJson: String
+        ) {
+            rows.value = rows.value.map {
+                if (it.id == messageId) {
+                    it.copy(
+                        content = newContent,
+                        isEdited = true,
+                        editedAt = editedAt,
+                        editHistoryJson = editHistoryJson
+                    )
+                } else {
+                    it
+                }
+            }
+        }
+
+        override suspend fun updateReactions(messageId: String, reactionsJson: String) {
+            rows.value = rows.value.map {
+                if (it.id == messageId) it.copy(reactionsJson = reactionsJson) else it
+            }
+        }
+
+        override suspend fun updateCallStatus(chatJid: String, callId: String, callStatus: String) {
+            rows.value = rows.value.map {
+                if (it.mediaType == SilentMessageEntity.MEDIA_TYPE_CALL &&
+                    (it.whatsappMessageId == callId || (it.chatJid == chatJid && it.callStatus == "incoming"))
+                ) {
+                    it.copy(callStatus = callStatus)
+                } else {
+                    it
+                }
+            }
+        }
+
         override fun countLocalUnreadFlow(): Flow<Int> =
             rows.map { list -> list.count { !it.isOutgoing && !it.isReadLocally } }
 
@@ -117,6 +171,11 @@ class SilentInboxRepositoryTest {
         override suspend fun getByChatJid(chatJid: String): SilentChatMetaEntity? =
             rows.value[chatJid]
 
+        override suspend fun updateAvatarPath(chatJid: String, avatarPath: String) {
+            val existing = rows.value[chatJid] ?: return
+            rows.value = rows.value + (chatJid to existing.copy(avatarPath = avatarPath))
+        }
+
         override suspend fun deleteByChatJid(chatJid: String) {
             rows.value = rows.value - chatJid
         }
@@ -139,10 +198,14 @@ class SilentInboxRepositoryTest {
         val displayNames: MutableMap<String, String> = mutableMapOf(),
         val phoneNumbers: MutableMap<String, String> = mutableMapOf(),
         val bios: MutableMap<String, String> = mutableMapOf(),
+        val contacts: MutableList<WaContactItem> = mutableListOf(),
+        val avatarBytes: MutableMap<String, ByteArray> = mutableMapOf(),
         val simulatedDownloadDelayMs: Long = 0L
     ) : SilentGatewayOperations {
         val markedRead = mutableListOf<Triple<String, String, String>>()
         val sentTexts = mutableListOf<Pair<String, String>>()
+        val sentReplies = mutableListOf<List<String>>()
+        val sentReactions = mutableListOf<List<String>>()
         val sentMediaCalls = mutableListOf<String>()
         val downloadToFileCount = AtomicInteger(0)
 
@@ -158,6 +221,27 @@ class SilentInboxRepositoryTest {
         override suspend fun sendText(target: String, text: String): Result<String> {
             sentTexts.add(target to text)
             return Result.success("out_${sentTexts.size}")
+        }
+
+        override suspend fun sendTextReply(
+            target: String,
+            text: String,
+            quotedMsgId: String,
+            quotedParticipant: String,
+            quotedText: String
+        ): Result<String> {
+            sentReplies.add(listOf(target, text, quotedMsgId, quotedParticipant, quotedText))
+            return Result.success("out_reply_${sentReplies.size}")
+        }
+
+        override suspend fun sendReaction(
+            chat: String,
+            sender: String,
+            targetMsgId: String,
+            emoji: String
+        ): Result<Unit> {
+            sentReactions.add(listOf(chat, sender, targetMsgId, emoji))
+            return Result.success(Unit)
         }
 
         override suspend fun sendImage(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> {
@@ -199,6 +283,20 @@ class SilentInboxRepositoryTest {
 
         override suspend fun resolveBio(jid: String): String =
             bios[jid].orEmpty()
+
+        override suspend fun fetchContacts(): List<WaContactItem> =
+            contacts.toList()
+
+        override suspend fun downloadProfilePicture(
+            jid: String,
+            destFile: File,
+            preview: Boolean
+        ): Result<String> {
+            val bytes = avatarBytes[jid] ?: return Result.success("")
+            destFile.parentFile?.mkdirs()
+            destFile.writeBytes(bytes)
+            return Result.success(destFile.absolutePath)
+        }
     }
 
     @Test
@@ -746,6 +844,222 @@ class SilentInboxRepositoryTest {
 
         assertEquals(3, gateway.sentMediaCalls.size)
         assertTrue(gateway.sentMediaCalls[2].contains("ptt=true"))
+
+        rootDir.deleteRecursively()
+    }
+
+    @Test
+    fun antiDeleteAndEditHistoryPreserveOriginalContentAndVersions() = runTest {
+        val dao = FakeSilentMessageDao()
+        val gateway = FakeSilentGatewayOps(isGatewayConnected = true)
+        val tempDir = Files.createTempDirectory("silent_antidelete_edit_test").toFile()
+        val repo = SilentInboxRepository(dao, gateway, tempDir)
+
+        val chat = "628123450000@s.whatsapp.net"
+        repo.recordIncomingText(chat, chat, false, "Transfer 500rb besok ya", "wa_edit_1", 1_700_003_000L, readReceiptSent = false)
+
+        // First edit -> original text saved in editHistoryJson
+        repo.recordEdit(chat, chat, "wa_edit_1", "Transfer 250rb besok ya", 1_700_003_060L)
+        // Second edit -> previous edited text also appended
+        repo.recordEdit(chat, chat, "wa_edit_1", "Jadi 100rb saja", 1_700_003_120L)
+
+        val afterEdit = repo.messagesForChatFlow(chat).first().single()
+        assertTrue(afterEdit.isEdited)
+        assertEquals("Jadi 100rb saja", afterEdit.content)
+        val history = SilentInboxLogic.parseEditHistory(afterEdit.editHistoryJson)
+        assertEquals(listOf("Transfer 500rb besok ya", "Transfer 250rb besok ya"), history.map { it.text })
+
+        // Sender deletes/revokes message -> local message and edit history stay intact!
+        repo.recordRevoke(chat, chat, "wa_edit_1", 1_700_003_200L)
+        val afterRevoke = repo.messagesForChatFlow(chat).first().single()
+        assertTrue(afterRevoke.isDeletedBySender)
+        assertEquals("Jadi 100rb saja", afterRevoke.content)
+        assertTrue(SilentInboxLogic.formatMessagePreview(afterRevoke).startsWith("[Dihapus]"))
+        assertEquals(0, gateway.markedRead.size)
+
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun callEventsLogIntoTimelineAndUpdateStatusWithoutPendingReadReceipts() = runTest {
+        val dao = FakeSilentMessageDao()
+        val gateway = FakeSilentGatewayOps(
+            isGatewayConnected = true,
+            displayNames = mutableMapOf("628555123456@s.whatsapp.net" to "Pak Bos")
+        )
+        val tempDir = Files.createTempDirectory("silent_call_test").toFile()
+        val repo = SilentInboxRepository(dao, gateway, tempDir)
+
+        val caller = "628555123456@s.whatsapp.net"
+        val incoming = repo.recordCallEvent(
+            caller = caller,
+            chat = caller,
+            isVideo = true,
+            isGroup = false,
+            status = "incoming",
+            callId = "call_991",
+            timestamp = 1_700_004_000L
+        )!!
+        assertEquals(SilentMessageEntity.MEDIA_TYPE_CALL, incoming.mediaType)
+        assertEquals("video", incoming.callType)
+        assertEquals("incoming", incoming.callStatus)
+
+        // Caller hangs up -> callStatus transitions to "missed" on the same row
+        repo.recordCallEvent(
+            caller = caller,
+            chat = caller,
+            isVideo = true,
+            isGroup = false,
+            status = "missed",
+            callId = "call_991",
+            timestamp = 1_700_004_030L
+        )
+        val messages = repo.messagesForChatFlow(caller).first()
+        assertEquals(1, messages.size)
+        assertEquals("missed", messages[0].callStatus)
+        assertEquals("Panggilan Video · Tak Terjawab", messages[0].content)
+
+        // Call rows must NOT count toward pending WhatsApp read receipts
+        val summary = repo.conversationsFlow.first().single()
+        assertEquals(0, summary.pendingReceiptCount)
+        assertEquals("[Panggilan Video · Tak Terjawab]", summary.lastMessagePreview)
+        assertTrue(dao.getPendingReadReceipts(caller).isEmpty())
+
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun syncedContactsParseJsonAndCacheProfilePicturesSilently() = runTest {
+        val dao = FakeSilentMessageDao()
+        val metaDao = FakeSilentChatMetaDao()
+        val jid = "628199988877@s.whatsapp.net"
+        val parsed = SilentInboxLogic.parseContactsJson(
+            """[{"jid":"$jid","name":"Raka Pratama","phone":"628199988877","businessName":"Toko Raka"},{"jid":"status@broadcast","name":"Status"}]"""
+        )
+        assertEquals(1, parsed.size)
+        assertEquals("Raka Pratama", parsed[0].name)
+
+        val gateway = FakeSilentGatewayOps(
+            isGatewayConnected = true,
+            displayNames = mutableMapOf(jid to "Raka Pratama"),
+            contacts = parsed.toMutableList(),
+            avatarBytes = mutableMapOf(jid to byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()))
+        )
+        val tempDir = Files.createTempDirectory("silent_contacts_avatar_test").toFile()
+        val repo = SilentInboxRepository(dao, gateway, tempDir, metaDao = metaDao)
+
+        // Starting a new chat fetches avatar silently
+        val meta = repo.startNewChat(jid).getOrThrow()
+        assertTrue(meta.avatarPath.isNotBlank())
+        assertTrue(File(meta.avatarPath).exists())
+        assertEquals(0, gateway.markedRead.size)
+
+        val enrichedContacts = repo.getSyncedContacts()
+        assertEquals(1, enrichedContacts.size)
+        assertEquals(meta.avatarPath, enrichedContacts[0].avatarPath)
+
+        val summary = repo.conversationsFlow.first().single()
+        assertEquals(meta.avatarPath, summary.avatarPath)
+
+        tempDir.deleteRecursively()
+    }
+
+    @Test
+    fun quotedRepliesReactionsStickersAndViewOnceWorkAndExportSilently() = runTest {
+        val dao = FakeSilentMessageDao()
+        val rootDir = Files.createTempDirectory("silent_rich_features_test").toFile()
+        val mediaDir = File(rootDir, "media").apply { mkdirs() }
+        val downloadsExportDir = File(rootDir, "downloads")
+        val gateway = FakeSilentGatewayOps(isGatewayConnected = true)
+        val repo = SilentInboxRepository(
+            dao = dao,
+            gatewayOps = gateway,
+            mediaDir = mediaDir,
+            mediaStore = LocalDirMediaStore(downloadsExportDir)
+        )
+
+        val chat = "628122233344@s.whatsapp.net"
+
+        // 1. Incoming View-Once photo
+        val viewOnce = repo.recordIncomingMedia(
+            WaMediaMessage(
+                sender = chat,
+                chat = chat,
+                isGroup = false,
+                mediaType = SilentMessageEntity.MEDIA_TYPE_IMAGE,
+                mimetype = "image/jpeg",
+                caption = "Rahasia",
+                filename = "",
+                messageId = "wa_vo_1",
+                timestamp = 1_700_005_000L,
+                isViewOnce = true,
+                payload = byteArrayOf(11, 22, 33, 44)
+            ),
+            readReceiptSent = false
+        )
+        assertTrue(viewOnce.isViewOnce)
+        assertEquals("[Sekali Lihat · Foto] Rahasia", SilentInboxLogic.formatMessagePreview(viewOnce))
+
+        val voLocal = repo.downloadMediaLocally(viewOnce).getOrThrow()
+        assertTrue(File(voLocal).exists())
+        // Zero blue ticks or view-once played receipts sent
+        assertEquals(0, gateway.markedRead.size)
+
+        val exportedVo = repo.exportMediaToDownloads(viewOnce.copy(localMediaPath = voLocal)).getOrThrow()
+        assertTrue(File(exportedVo).exists())
+
+        // 2. Incoming Sticker (.webp) with quote context
+        val sticker = repo.recordIncomingMedia(
+            WaMediaMessage(
+                sender = chat,
+                chat = chat,
+                isGroup = false,
+                mediaType = SilentMessageEntity.MEDIA_TYPE_STICKER,
+                mimetype = "image/webp",
+                caption = "",
+                filename = "",
+                messageId = "wa_stk_1",
+                timestamp = 1_700_005_100L,
+                replyToId = "wa_vo_1",
+                replyToSender = chat,
+                replyToPreview = "Rahasia",
+                payload = byteArrayOf(55, 66, 77)
+            ),
+            readReceiptSent = false
+        )
+        assertEquals(SilentMessageEntity.MEDIA_TYPE_STICKER, sticker.mediaType)
+        assertEquals("wa_vo_1", sticker.replyToMessageId)
+        val stkLocal = repo.downloadMediaLocally(sticker).getOrThrow()
+        assertTrue(stkLocal.endsWith(".webp"))
+        assertEquals(0, gateway.markedRead.size)
+
+        // 3. Peer sends emoji reaction & user sends/toggles emoji reaction
+        repo.recordReaction(chat, chat, "wa_vo_1", "❤️", 1_700_005_150L)
+        val afterPeerReaction = dao.findById(viewOnce.id)!!
+        assertEquals(listOf("❤️" to 1), SilentInboxLogic.summarizeReactions(afterPeerReaction.reactionsJson))
+
+        assertTrue(repo.sendReactionAndRestoreReadReceipts(afterPeerReaction, "👍").isSuccess)
+        assertEquals(1, gateway.sentReactions.size)
+        assertEquals(listOf(chat, chat, "wa_vo_1", "👍"), gateway.sentReactions[0])
+        val afterMyReaction = dao.findById(viewOnce.id)!!
+        assertEquals(
+            listOf("❤️" to 1, "👍" to 1),
+            SilentInboxLogic.summarizeReactions(afterMyReaction.reactionsJson)
+        )
+
+        // Tapping same emoji again removes user's reaction
+        assertTrue(repo.sendReactionAndRestoreReadReceipts(afterMyReaction, "👍").isSuccess)
+        assertEquals("", gateway.sentReactions[1][3])
+        assertEquals(listOf("❤️" to 1), SilentInboxLogic.summarizeReactions(dao.findById(viewOnce.id)!!.reactionsJson))
+
+        // 4. Quoted reply sends via sendTextReply and persists quote fields
+        assertTrue(repo.replyAndRestoreReadReceipts(chat, "Noted ya!", replyTo = afterMyReaction).isSuccess)
+        assertEquals(1, gateway.sentReplies.size)
+        assertEquals("wa_vo_1", gateway.sentReplies[0][2])
+        val outgoingReply = repo.messagesForChatFlow(chat).first().last()
+        assertTrue(outgoingReply.isOutgoing)
+        assertEquals("wa_vo_1", outgoingReply.replyToMessageId)
+        assertEquals("Rahasia", outgoingReply.replyToPreview)
 
         rootDir.deleteRecursively()
     }

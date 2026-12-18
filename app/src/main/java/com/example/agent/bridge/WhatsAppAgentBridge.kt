@@ -340,6 +340,15 @@ class WhatsAppAgentBridge private constructor(
     private val _isSilentModeEnabled = MutableStateFlow(gatewayManager.isSilentMode.value)
     val isSilentModeEnabled: StateFlow<Boolean> = _isSilentModeEnabled.asStateFlow()
 
+    /** Optional auto-reply sent to callers when unable to pick up (always suppressed in Silent Mode). */
+    private val _callBusyAutoReplyEnabled = MutableStateFlow(false)
+    val callBusyAutoReplyEnabled: StateFlow<Boolean> = _callBusyAutoReplyEnabled.asStateFlow()
+
+    private val _callBusyAutoReplyText = MutableStateFlow(AgentConfigEntity.DEFAULT_CALL_AUTO_REPLY)
+    val callBusyAutoReplyText: StateFlow<String> = _callBusyAutoReplyText.asStateFlow()
+
+    private val repliedCallIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
     val silentMediaStore: AndroidSilentMediaStore = AndroidSilentMediaStore(context)
 
     /** Persistent local inbox capturing all incoming WhatsApp messages (private + group, text + media). */
@@ -416,6 +425,10 @@ class WhatsAppAgentBridge private constructor(
                     _browserSites.value = SiteCredentialStore.decode(
                         SecretCipher.decrypt(saved.browserSites)
                     )
+                    _callBusyAutoReplyEnabled.value = saved.callBusyAutoReplyEnabled
+                    _callBusyAutoReplyText.value = saved.callBusyAutoReplyText.ifBlank {
+                        AgentConfigEntity.DEFAULT_CALL_AUTO_REPLY
+                    }
                     applyTerminalTools(toolRegistry, saved.terminalEnabled)
                     applyBrowserTools(toolRegistry, saved.browserEnabled)
                     updateModelRouter()
@@ -441,12 +454,44 @@ class WhatsAppAgentBridge private constructor(
             }
         }
 
-        // Register listeners to gateway incoming messages
-        gatewayManager.addMessageListener { sender, chat, isGroup, text, messageId, timestamp ->
-            handleIncomingMessage(sender, chat, isGroup, text, messageId, timestamp)
+        // Register listeners to gateway incoming messages, media, revokes, edits, reactions, & calls
+        gatewayManager.addMessageListener { sender, chat, isGroup, text, messageId, timestamp, replyToId, replyToSender, replyToPreview ->
+            handleIncomingMessage(sender, chat, isGroup, text, messageId, timestamp, replyToId, replyToSender, replyToPreview)
         }
         gatewayManager.addMediaListener { media ->
             handleIncomingMedia(media)
+        }
+        gatewayManager.addRevokeListener { chat, sender, targetMessageId, _, timestamp ->
+            scope.launch {
+                runCatching {
+                    silentInboxRepository.recordRevoke(chat, sender, targetMessageId, timestamp)
+                    SilentInboxWidgetProvider.requestUpdate(context)
+                }
+            }
+        }
+        gatewayManager.addEditListener { chat, sender, targetMessageId, newText, _, timestamp ->
+            scope.launch {
+                runCatching {
+                    silentInboxRepository.recordEdit(chat, sender, targetMessageId, newText, timestamp)
+                    SilentInboxWidgetProvider.requestUpdate(context)
+                }
+            }
+        }
+        gatewayManager.addReactionListener { chat, sender, targetMessageId, emoji, isFromMe, timestamp ->
+            scope.launch {
+                runCatching {
+                    silentInboxRepository.recordReaction(
+                        chat = chat,
+                        sender = if (isFromMe) "Me" else sender,
+                        targetMessageId = targetMessageId,
+                        emoji = emoji,
+                        timestamp = timestamp
+                    )
+                }
+            }
+        }
+        gatewayManager.addCallListener { caller, chat, isVideo, isGroup, status, callId, timestamp ->
+            handleIncomingCall(caller, chat, isVideo, isGroup, status, callId, timestamp)
         }
     }
 
@@ -671,6 +716,16 @@ class WhatsAppAgentBridge private constructor(
         return disabledAutoReply
     }
 
+    fun setCallBusyAutoReplyEnabled(enabled: Boolean) {
+        _callBusyAutoReplyEnabled.value = enabled
+        persistConfig()
+    }
+
+    fun setCallBusyAutoReplyText(text: String) {
+        _callBusyAutoReplyText.value = text.ifBlank { AgentConfigEntity.DEFAULT_CALL_AUTO_REPLY }
+        persistConfig()
+    }
+
     fun setUseEchoFallback(useEcho: Boolean) {
         _useEchoFallback.value = useEcho
         updateModelRouter()
@@ -876,6 +931,8 @@ class WhatsAppAgentBridge private constructor(
                         browserSites = SecretCipher.encrypt(SiteCredentialStore.encode(_browserSites.value)),
                         browserUserAgent = _browserUserAgent.value,
                         silentModeEnabled = _isSilentModeEnabled.value,
+                        callBusyAutoReplyEnabled = _callBusyAutoReplyEnabled.value,
+                        callBusyAutoReplyText = _callBusyAutoReplyText.value,
                         updatedAt = System.currentTimeMillis()
                     )
                 )
@@ -886,7 +943,7 @@ class WhatsAppAgentBridge private constructor(
     }
 
     // ==================================================================================
-    // Incoming WhatsApp TEXT
+    // Incoming WhatsApp TEXT & CALLS
     // ==================================================================================
 
     private fun handleIncomingMessage(
@@ -895,7 +952,10 @@ class WhatsAppAgentBridge private constructor(
         isGroup: Boolean,
         text: String,
         messageId: String,
-        timestamp: Long
+        timestamp: Long,
+        replyToId: String = "",
+        replyToSender: String = "",
+        replyToPreview: String = ""
     ) {
         if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(sender)) {
             return
@@ -914,7 +974,10 @@ class WhatsAppAgentBridge private constructor(
                         text = text,
                         whatsappMessageId = messageId,
                         timestamp = timestamp,
-                        readReceiptSent = receiptWasSent
+                        readReceiptSent = receiptWasSent,
+                        replyToMessageId = replyToId,
+                        replyToSender = replyToSender,
+                        replyToPreview = replyToPreview
                     )
                     if (isSilent) {
                         val unreadInChat = silentInboxRepository.getUnreadMessagesForChat(saved.chatJid)
@@ -1323,12 +1386,14 @@ class WhatsAppAgentBridge private constructor(
                 }
                 SilentInboxWidgetProvider.requestUpdate(context)
 
-                // Fast silent pre-fetch for small media (photos & voice notes/audio) so they
-                // open & play immediately in the app without sending blue ticks.
-                if (silentMediaStore.config.value.autoDownloadSmallMedia &&
-                    (saved.mediaType == SilentMessageEntity.MEDIA_TYPE_IMAGE ||
-                        saved.mediaType == SilentMessageEntity.MEDIA_TYPE_AUDIO)
-                ) {
+                // Fast silent pre-fetch for View-Once, Stickers, or small media (photos & voice notes)
+                // so ephemeral media never expires and opens cleanly without blue ticks.
+                val shouldAutoDownload = media.isViewOnce ||
+                    saved.mediaType == SilentMessageEntity.MEDIA_TYPE_STICKER ||
+                    (silentMediaStore.config.value.autoDownloadSmallMedia &&
+                        (saved.mediaType == SilentMessageEntity.MEDIA_TYPE_IMAGE ||
+                            saved.mediaType == SilentMessageEntity.MEDIA_TYPE_AUDIO))
+                if (shouldAutoDownload) {
                     silentInboxRepository.downloadMediaLocally(saved)
                 }
             } catch (_: Exception) {
@@ -1377,6 +1442,55 @@ class WhatsAppAgentBridge private constructor(
                 timestamp = media.timestamp,
                 mediaInfo = "${media.mediaType}:${media.mimetype}"
             )
+        }
+    }
+
+    private fun handleIncomingCall(
+        caller: String,
+        chat: String,
+        isVideo: Boolean,
+        isGroup: Boolean,
+        status: String,
+        callId: String,
+        timestamp: Long
+    ) {
+        if (SilentInboxLogic.isIgnoredSystemJid(chat) || SilentInboxLogic.isIgnoredSystemJid(caller)) return
+        val isSilent = gatewayManager.isSilentMode.value
+        scope.launch {
+            try {
+                val saved = silentInboxRepository.recordCallEvent(
+                    caller = caller,
+                    chat = chat,
+                    isVideo = isVideo,
+                    isGroup = isGroup,
+                    status = status,
+                    callId = callId,
+                    timestamp = timestamp
+                )
+                if (saved != null && isSilent && status != "ended") {
+                    val unreadInChat = silentInboxRepository.getUnreadMessagesForChat(saved.chatJid)
+                    SilentNotificationHelper.notifyIncomingSilentMessage(context, saved, unreadInChat)
+                }
+                SilentInboxWidgetProvider.requestUpdate(context)
+
+                // Optional busy call auto-reply: strictly disabled when Silent Mode is ON or for group calls
+                if (status == "incoming" && !isSilent && !_isSilentModeEnabled.value &&
+                    _callBusyAutoReplyEnabled.value && !isGroup
+                ) {
+                    val targetChat = chat.ifBlank { caller }
+                    if (targetChat.isNotBlank() && (callId.isBlank() || repliedCallIds.add(callId))) {
+                        val decision = contactAccess.getDecision(agentIdFromJid(targetChat), _whitelistMode.value)
+                        if (decision != ContactAccessRepository.Decision.BLOCK) {
+                            val replyMsg = _callBusyAutoReplyText.value.ifBlank {
+                                AgentConfigEntity.DEFAULT_CALL_AUTO_REPLY
+                            }
+                            gatewayManager.sendText(targetChat, replyMsg)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                // Best-effort call capture
+            }
         }
     }
 

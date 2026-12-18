@@ -43,7 +43,7 @@ import com.example.agent.storage.entity.SilentMessageEntity
         SilentMessageEntity::class,
         SilentChatMetaEntity::class
     ],
-    version = 9,
+    version = 10,
     exportSchema = false
 )
 abstract class AgentDatabase : RoomDatabase() {
@@ -243,6 +243,34 @@ abstract class AgentDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * v9 -> v10: anti-delete flags, message edit history, view-once flag, reply quotes,
+         * reactions, call log metadata on silent_messages, avatar cache path on silent_chat_meta,
+         * and optional call busy auto-reply columns on agent_configs.
+         */
+        private val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `isDeletedBySender` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `deletedAt` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `isEdited` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `editedAt` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `editHistoryJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `isViewOnce` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `replyToMessageId` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `replyToSender` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `replyToPreview` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `reactionsJson` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `callType` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_messages` ADD COLUMN `callStatus` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `silent_chat_meta` ADD COLUMN `avatarPath` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `agent_configs` ADD COLUMN `callBusyAutoReplyEnabled` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "ALTER TABLE `agent_configs` ADD COLUMN `callBusyAutoReplyText` TEXT NOT NULL " +
+                        "DEFAULT 'Maaf, saya sedang tidak bisa mengangkat panggilan saat ini.'"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AgentDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -258,7 +286,8 @@ abstract class AgentDatabase : RoomDatabase() {
                     MIGRATION_5_6,
                     MIGRATION_6_7,
                     MIGRATION_7_8,
-                    MIGRATION_8_9
+                    MIGRATION_8_9,
+                    MIGRATION_9_10
                 )
                 .build()
                 .also { INSTANCE = it }

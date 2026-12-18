@@ -31,6 +31,7 @@ data class SilentConversationSummary(
     val displayPhone: String = "",
     /** WhatsApp profile About/Bio ("Status") or group description when available. */
     val displayBio: String = "",
+    val avatarPath: String = "",
     val isGroup: Boolean,
     val lastMessagePreview: String,
     val lastTimestamp: Long,
@@ -49,6 +50,19 @@ data class SilentConversationIdentity(
     val displayBio: String = ""
 )
 
+/** Single historical text version recorded before a message was edited by the sender. */
+data class SilentEditHistoryEntry(
+    val text: String,
+    val timestamp: Long
+)
+
+/** Single emoji reaction attached to a WhatsApp message. */
+data class SilentReactionEntry(
+    val sender: String,
+    val emoji: String,
+    val timestamp: Long
+)
+
 /**
  * Minimal gateway operations needed by [SilentInboxRepository].
  * Abstracted behind an interface so Silent Mode reply/read-receipt behavior can be
@@ -58,6 +72,19 @@ interface SilentGatewayOperations {
     val isGatewayConnected: Boolean
     suspend fun markReadExplicit(chat: String, sender: String, messageId: String): Result<Unit>
     suspend fun sendText(target: String, text: String): Result<String>
+    suspend fun sendTextReply(
+        target: String,
+        text: String,
+        quotedMsgId: String,
+        quotedParticipant: String,
+        quotedText: String
+    ): Result<String> = sendText(target, text)
+    suspend fun sendReaction(
+        chat: String,
+        sender: String,
+        targetMsgId: String,
+        emoji: String
+    ): Result<Unit> = Result.success(Unit)
     suspend fun sendImage(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> =
         Result.failure(UnsupportedOperationException("sendImage not implemented"))
     suspend fun sendVideo(target: String, data: ByteArray, mimetype: String, caption: String): Result<String> =
@@ -75,6 +102,12 @@ interface SilentGatewayOperations {
     suspend fun resolveDisplayName(jid: String): String = ""
     suspend fun resolvePhoneNumber(jid: String): String = ""
     suspend fun resolveBio(jid: String): String = ""
+    suspend fun fetchContacts(): List<WaContactItem> = emptyList()
+    suspend fun downloadProfilePicture(
+        jid: String,
+        destFile: File,
+        preview: Boolean = true
+    ): Result<String> = Result.success("")
 }
 
 /**
@@ -291,24 +324,280 @@ object SilentInboxLogic {
         }
     }
 
-    /** Builds a concise preview string for conversation lists. */
+    fun formatCallTitle(callType: String, callStatus: String): String {
+        val kind = if (callType.equals("video", ignoreCase = true)) "Panggilan Video" else "Panggilan Suara"
+        val statusLabel = when (callStatus.lowercase()) {
+            "missed" -> "Tak Terjawab"
+            "ended" -> "Selesai"
+            "incoming" -> "Masuk"
+            else -> ""
+        }
+        return if (statusLabel.isNotBlank()) "$kind · $statusLabel" else kind
+    }
+
+    /** Builds a concise preview string for conversation lists, quotes, and notifications. */
     fun formatMessagePreview(message: SilentMessageEntity): String {
+        if (message.mediaType == SilentMessageEntity.MEDIA_TYPE_CALL) {
+            return "[${formatCallTitle(message.callType, message.callStatus)}]"
+        }
         val prefix = if (message.isOutgoing) "Anda: " else ""
+        val deletedTag = if (message.isDeletedBySender) "[Dihapus] " else ""
+        val viewOnceTag = if (message.isViewOnce) "Sekali Lihat · " else ""
         val body = when (message.mediaType) {
             SilentMessageEntity.MEDIA_TYPE_IMAGE -> {
-                if (message.content.isNotBlank()) "[Foto] ${message.content}" else "[Foto]"
+                if (message.content.isNotBlank()) "[${viewOnceTag}Foto] ${message.content}" else "[${viewOnceTag}Foto]"
             }
-            SilentMessageEntity.MEDIA_TYPE_AUDIO -> "[Voice Note / Audio]"
+            SilentMessageEntity.MEDIA_TYPE_AUDIO -> "[${viewOnceTag}Voice Note / Audio]"
             SilentMessageEntity.MEDIA_TYPE_VIDEO -> {
-                if (message.content.isNotBlank()) "[Video] ${message.content}" else "[Video]"
+                if (message.content.isNotBlank()) "[${viewOnceTag}Video] ${message.content}" else "[${viewOnceTag}Video]"
             }
+            SilentMessageEntity.MEDIA_TYPE_STICKER -> "[Stiker]"
             SilentMessageEntity.MEDIA_TYPE_DOCUMENT -> {
                 val label = message.fileName.ifBlank { message.content }
-                if (label.isNotBlank()) "[Dokumen] $label" else "[Dokumen]"
+                if (label.isNotBlank()) "[${viewOnceTag}Dokumen] $label" else "[${viewOnceTag}Dokumen]"
             }
             else -> message.content.ifBlank { "(Pesan kosong)" }
         }
-        return "$prefix$body"
+        return "$deletedTag$prefix$body"
+    }
+
+    fun jsonEscape(value: String): String = buildString(value.length + 8) {
+        for (ch in value) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                '\b' -> append("\\b")
+                '\u000C' -> append("\\f")
+                else -> if (ch.code < 0x20) {
+                    append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+                } else {
+                    append(ch)
+                }
+            }
+        }
+    }
+
+    /** Lightweight, zero-dependency parser for flat JSON arrays of objects (`[{...}, ...]`). */
+    fun parseJsonObjects(rawJson: String): List<Map<String, String>> {
+        val src = rawJson.trim()
+        if (src.isEmpty() || !src.startsWith("[")) return emptyList()
+        val result = mutableListOf<Map<String, String>>()
+        var i = 0
+        val n = src.length
+
+        fun skipWs() {
+            while (i < n && src[i].isWhitespace()) i++
+        }
+
+        fun readString(): String {
+            if (i >= n || src[i] != '"') return ""
+            i++ // skip opening quote
+            val sb = StringBuilder()
+            while (i < n) {
+                val c = src[i++]
+                when {
+                    c == '"' -> return sb.toString()
+                    c == '\\' && i < n -> {
+                        when (val esc = src[i++]) {
+                            '"' -> sb.append('"')
+                            '\\' -> sb.append('\\')
+                            '/' -> sb.append('/')
+                            'b' -> sb.append('\b')
+                            'f' -> sb.append('\u000C')
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            'u' -> if (i + 4 <= n) {
+                                val hex = src.substring(i, i + 4)
+                                val code = hex.toIntOrNull(16)
+                                if (code != null) sb.append(code.toChar())
+                                i += 4
+                            }
+                            else -> sb.append(esc)
+                        }
+                    }
+                    else -> sb.append(c)
+                }
+            }
+            return sb.toString()
+        }
+
+        fun skipNestedValue() {
+            skipWs()
+            if (i >= n) return
+            when (src[i]) {
+                '"' -> readString()
+                '{' -> {
+                    var depth = 0
+                    while (i < n) {
+                        val c = src[i]
+                        if (c == '"') {
+                            readString()
+                        } else {
+                            if (c == '{') depth++
+                            else if (c == '}') {
+                                depth--
+                                i++
+                                if (depth <= 0) break
+                                continue
+                            }
+                            i++
+                        }
+                    }
+                }
+                '[' -> {
+                    var depth = 0
+                    while (i < n) {
+                        val c = src[i]
+                        if (c == '"') {
+                            readString()
+                        } else {
+                            if (c == '[') depth++
+                            else if (c == ']') {
+                                depth--
+                                i++
+                                if (depth <= 0) break
+                                continue
+                            }
+                            i++
+                        }
+                    }
+                }
+                else -> {
+                    while (i < n && src[i] != ',' && src[i] != '}' && src[i] != ']') i++
+                }
+            }
+        }
+
+        i++ // skip '['
+        while (i < n) {
+            skipWs()
+            if (i >= n || src[i] == ']') break
+            if (src[i] == ',') {
+                i++
+                continue
+            }
+            if (src[i] != '{') {
+                skipNestedValue()
+                continue
+            }
+            i++ // skip '{'
+            val map = linkedMapOf<String, String>()
+            while (i < n) {
+                skipWs()
+                if (i >= n) break
+                if (src[i] == '}') {
+                    i++
+                    break
+                }
+                if (src[i] == ',') {
+                    i++
+                    continue
+                }
+                val key = if (src[i] == '"') readString() else break
+                skipWs()
+                if (i < n && src[i] == ':') i++ else break
+                skipWs()
+                if (i >= n) break
+                val value = when (src[i]) {
+                    '"' -> readString()
+                    '{', '[' -> {
+                        skipNestedValue()
+                        ""
+                    }
+                    else -> {
+                        val start = i
+                        while (i < n && src[i] != ',' && src[i] != '}' && !src[i].isWhitespace()) i++
+                        val token = src.substring(start, i)
+                        if (token == "null") "" else token
+                    }
+                }
+                map[key] = value
+            }
+            result.add(map)
+        }
+        return result
+    }
+
+    fun parseContactsJson(json: String): List<WaContactItem> {
+        if (json.isBlank()) return emptyList()
+        return parseJsonObjects(json)
+            .mapNotNull { obj ->
+                val jid = obj["jid"].orEmpty().trim()
+                if (jid.isEmpty() || isIgnoredSystemJid(jid)) return@mapNotNull null
+                WaContactItem(
+                    jid = jid,
+                    name = obj["name"].orEmpty().trim(),
+                    phone = obj["phone"].orEmpty().trim(),
+                    businessName = obj["businessName"].orEmpty().trim()
+                )
+            }
+    }
+
+    fun parseEditHistory(json: String): List<SilentEditHistoryEntry> {
+        if (json.isBlank()) return emptyList()
+        return parseJsonObjects(json).mapNotNull { obj ->
+            val text = obj["text"] ?: return@mapNotNull null
+            val ts = obj["ts"]?.toLongOrNull() ?: 0L
+            SilentEditHistoryEntry(text = text, timestamp = ts)
+        }
+    }
+
+    fun appendEditHistory(existingJson: String, previousText: String, editedAtMs: Long): String {
+        val current = parseEditHistory(existingJson).toMutableList()
+        val last = current.lastOrNull()
+        if (last == null || last.text != previousText) {
+            current.add(SilentEditHistoryEntry(text = previousText, timestamp = editedAtMs))
+        }
+        return current.joinToString(prefix = "[", postfix = "]", separator = ",") { entry ->
+            "{\"text\":\"${jsonEscape(entry.text)}\",\"ts\":${entry.timestamp}}"
+        }
+    }
+
+    fun parseReactions(json: String): List<SilentReactionEntry> {
+        if (json.isBlank()) return emptyList()
+        return parseJsonObjects(json).mapNotNull { obj ->
+            val emoji = obj["emoji"].orEmpty().trim()
+            if (emoji.isEmpty()) return@mapNotNull null
+            SilentReactionEntry(
+                sender = obj["sender"].orEmpty().trim(),
+                emoji = emoji,
+                timestamp = obj["ts"]?.toLongOrNull() ?: 0L
+            )
+        }
+    }
+
+    fun applyReaction(
+        existingJson: String,
+        sender: String,
+        emoji: String,
+        timestampMs: Long
+    ): String {
+        val cleanSender = sender.trim().ifBlank { "unknown" }
+        val cleanEmoji = emoji.trim()
+        val filtered = parseReactions(existingJson)
+            .filterNot { it.sender.equals(cleanSender, ignoreCase = true) }
+            .toMutableList()
+        if (cleanEmoji.isNotEmpty()) {
+            filtered.add(SilentReactionEntry(sender = cleanSender, emoji = cleanEmoji, timestamp = timestampMs))
+        }
+        if (filtered.isEmpty()) return ""
+        return filtered.joinToString(prefix = "[", postfix = "]", separator = ",") { entry ->
+            "{\"sender\":\"${jsonEscape(entry.sender)}\",\"emoji\":\"${jsonEscape(entry.emoji)}\",\"ts\":${entry.timestamp}}"
+        }
+    }
+
+    fun summarizeReactions(json: String): List<Pair<String, Int>> {
+        val list = parseReactions(json)
+        if (list.isEmpty()) return emptyList()
+        val counts = linkedMapOf<String, Int>()
+        for (item in list) {
+            counts[item.emoji] = (counts[item.emoji] ?: 0) + 1
+        }
+        return counts.entries.map { it.key to it.value }
     }
 
     /**
@@ -344,6 +633,7 @@ object SilentInboxLogic {
                         displayTitle = identity.displayTitle,
                         displayPhone = identity.displayPhone,
                         displayBio = identity.displayBio,
+                        avatarPath = meta?.avatarPath.orEmpty(),
                         isGroup = isGroup,
                         lastMessagePreview = "Belum ada pesan — ketuk untuk mulai chat",
                         lastTimestamp = meta?.createdAt ?: 0L,
@@ -357,13 +647,15 @@ object SilentInboxLogic {
                     val latest = chatMessages.maxBy { it.timestamp }
                     val localUnread = chatMessages.count { !it.isOutgoing && !it.isReadLocally }
                     val pendingReceipts = chatMessages.count {
-                        !it.isOutgoing && !it.readReceiptSent && it.whatsappMessageId.isNotBlank()
+                        !it.isOutgoing && !it.readReceiptSent && it.whatsappMessageId.isNotBlank() &&
+                            it.mediaType != SilentMessageEntity.MEDIA_TYPE_CALL
                     }
                     SilentConversationSummary(
                         chatJid = chatJid,
                         displayTitle = identity.displayTitle,
                         displayPhone = identity.displayPhone,
                         displayBio = identity.displayBio,
+                        avatarPath = meta?.avatarPath.orEmpty(),
                         isGroup = isGroup,
                         lastMessagePreview = formatMessagePreview(latest),
                         lastTimestamp = latest.timestamp,
@@ -451,6 +743,7 @@ object SilentInboxLogic {
             "text/plain" -> "txt"
             else -> when (mediaType) {
                 SilentMessageEntity.MEDIA_TYPE_IMAGE -> "jpg"
+                SilentMessageEntity.MEDIA_TYPE_STICKER -> "webp"
                 SilentMessageEntity.MEDIA_TYPE_AUDIO -> "ogg"
                 SilentMessageEntity.MEDIA_TYPE_VIDEO -> "mp4"
                 else -> "bin"
@@ -566,6 +859,8 @@ class SilentInboxRepository(
         metaDao?.deleteSystemNoiseChats()
     }
 
+    private val avatarDir = File(mediaDir.parentFile ?: mediaDir, "silent_avatars")
+
     /** Records an incoming text message (private or group) into the local Silent Inbox. */
     suspend fun recordIncomingText(
         sender: String,
@@ -574,7 +869,10 @@ class SilentInboxRepository(
         text: String,
         whatsappMessageId: String,
         timestamp: Long,
-        readReceiptSent: Boolean
+        readReceiptSent: Boolean,
+        replyToMessageId: String = "",
+        replyToSender: String = "",
+        replyToPreview: String = ""
     ): SilentMessageEntity {
         val normalizedChat = chat.ifBlank { sender }
         val normalizedSender = sender.ifBlank { normalizedChat }
@@ -620,13 +918,17 @@ class SilentInboxRepository(
             isOutgoing = false,
             isReadLocally = false,
             readReceiptSent = readReceiptSent,
+            replyToMessageId = replyToMessageId,
+            replyToSender = replyToSender,
+            replyToPreview = replyToPreview,
             timestamp = SilentInboxLogic.normalizeTimestampMs(timestamp)
         )
         dao.insert(entity)
+        runCatching { ensureChatAvatar(normalizedChat, forceRefresh = false) }
         return entity
     }
 
-    /** Records an incoming media message (image/audio/video/document) and persists its payload for on-demand local viewing. */
+    /** Records an incoming media message (image/audio/video/document/sticker/view-once) and persists its payload locally. */
     suspend fun recordIncomingMedia(
         media: WaMediaMessage,
         readReceiptSent: Boolean
@@ -679,12 +981,163 @@ class SilentInboxRepository(
             isOutgoing = false,
             isReadLocally = false,
             readReceiptSent = readReceiptSent,
+            isViewOnce = media.isViewOnce,
+            replyToMessageId = media.replyToId,
+            replyToSender = media.replyToSender,
+            replyToPreview = media.replyToPreview,
             timestamp = SilentInboxLogic.normalizeTimestampMs(media.timestamp)
         )
         if (media.payload.isNotEmpty()) {
             savePendingPayload(rowId, media.payload)
         }
         dao.insert(entity)
+        runCatching { ensureChatAvatar(normalizedChat, forceRefresh = false) }
+        return entity
+    }
+
+    /** Anti-Delete: flags a revoked message while keeping the original content and media intact locally. */
+    suspend fun recordRevoke(
+        chat: String,
+        sender: String,
+        targetMessageId: String,
+        timestamp: Long
+    ) {
+        val normalizedChat = chat.ifBlank { sender }
+        if (normalizedChat.isBlank() || targetMessageId.isBlank() || SilentInboxLogic.isIgnoredSystemJid(normalizedChat)) return
+        val existing = dao.findByWhatsappMessageId(normalizedChat, targetMessageId)
+            ?: dao.findById(targetMessageId)
+            ?: return
+        dao.markDeletedBySender(
+            chatJid = existing.chatJid,
+            whatsappMessageId = existing.whatsappMessageId.ifBlank { targetMessageId },
+            deletedAt = SilentInboxLogic.normalizeTimestampMs(timestamp)
+        )
+    }
+
+    /** Edit History: preserves prior text into [SilentMessageEntity.editHistoryJson] before updating to [newText]. */
+    suspend fun recordEdit(
+        chat: String,
+        sender: String,
+        targetMessageId: String,
+        newText: String,
+        timestamp: Long
+    ) {
+        val normalizedChat = chat.ifBlank { sender }
+        if (normalizedChat.isBlank() || targetMessageId.isBlank() || SilentInboxLogic.isIgnoredSystemJid(normalizedChat)) return
+        val existing = dao.findByWhatsappMessageId(normalizedChat, targetMessageId)
+            ?: dao.findById(targetMessageId)
+            ?: return
+        if (existing.content == newText) return
+        val prevTimestamp = existing.editedAt.takeIf { it > 0L } ?: existing.timestamp
+        val updatedHistory = SilentInboxLogic.appendEditHistory(
+            existingJson = existing.editHistoryJson,
+            previousText = existing.content,
+            editedAtMs = prevTimestamp
+        )
+        dao.applyMessageEdit(
+            messageId = existing.id,
+            newContent = newText,
+            editedAt = SilentInboxLogic.normalizeTimestampMs(timestamp),
+            editHistoryJson = updatedHistory
+        )
+    }
+
+    /** Records (or clears when [emoji] is empty) an incoming or outgoing emoji reaction on a message. */
+    suspend fun recordReaction(
+        chat: String,
+        sender: String,
+        targetMessageId: String,
+        emoji: String,
+        timestamp: Long
+    ) {
+        val normalizedChat = chat.ifBlank { sender }
+        if (normalizedChat.isBlank() || targetMessageId.isBlank() || SilentInboxLogic.isIgnoredSystemJid(normalizedChat)) return
+        val existing = dao.findByWhatsappMessageId(normalizedChat, targetMessageId)
+            ?: dao.findById(targetMessageId)
+            ?: return
+        val updatedJson = SilentInboxLogic.applyReaction(
+            existingJson = existing.reactionsJson,
+            sender = sender.ifBlank { normalizedChat },
+            emoji = emoji,
+            timestampMs = SilentInboxLogic.normalizeTimestampMs(timestamp)
+        )
+        dao.updateReactions(existing.id, updatedJson)
+    }
+
+    /** Logs an incoming/missed/ended WhatsApp voice or video call event into the Silent Inbox timeline. */
+    suspend fun recordCallEvent(
+        caller: String,
+        chat: String,
+        isVideo: Boolean,
+        isGroup: Boolean,
+        status: String,
+        callId: String,
+        timestamp: Long
+    ): SilentMessageEntity? {
+        val normalizedChat = chat.ifBlank { caller }
+        val normalizedCaller = caller.ifBlank { normalizedChat }
+        if (normalizedChat.isBlank() || SilentInboxLogic.isIgnoredSystemJid(normalizedChat) ||
+            SilentInboxLogic.isIgnoredSystemJid(normalizedCaller)
+        ) {
+            return null
+        }
+
+        val cleanStatus = status.ifBlank { "incoming" }
+        val callType = if (isVideo) "video" else "voice"
+        val groupChat = isGroup || normalizedChat.endsWith("@g.us")
+
+        if (callId.isNotBlank()) {
+            val existing = dao.findByWhatsappMessageId(normalizedChat, callId)
+                ?: dao.findById("call_$callId")
+            if (existing != null) {
+                val updated = existing.copy(
+                    callStatus = cleanStatus,
+                    content = SilentInboxLogic.formatCallTitle(callType, cleanStatus)
+                )
+                dao.insert(updated)
+                return updated
+            }
+        }
+
+        val resolvedSenderName = gatewayOps.resolveDisplayName(normalizedCaller)
+        val resolvedChatName = if (groupChat) {
+            gatewayOps.resolveDisplayName(normalizedChat)
+        } else {
+            gatewayOps.resolveDisplayName(normalizedChat).ifBlank { resolvedSenderName }
+        }
+        val resolvedSenderPhone = SilentInboxLogic.formatInternationalPhone(
+            gatewayOps.resolvePhoneNumber(normalizedCaller).ifBlank { normalizedCaller }
+        )
+        val resolvedChatPhone = if (groupChat) {
+            ""
+        } else {
+            SilentInboxLogic.formatInternationalPhone(
+                gatewayOps.resolvePhoneNumber(normalizedChat).ifBlank { normalizedChat }
+            ).ifBlank { resolvedSenderPhone }
+        }
+
+        val rowId = if (callId.isNotBlank()) "call_$callId" else "call_${UUID.randomUUID()}"
+        val entity = SilentMessageEntity(
+            id = rowId,
+            chatJid = normalizedChat,
+            senderJid = normalizedCaller,
+            chatName = resolvedChatName,
+            senderName = resolvedSenderName,
+            chatPhone = resolvedChatPhone,
+            senderPhone = resolvedSenderPhone,
+            isGroup = groupChat,
+            whatsappMessageId = callId,
+            content = SilentInboxLogic.formatCallTitle(callType, cleanStatus),
+            mediaType = SilentMessageEntity.MEDIA_TYPE_CALL,
+            isOutgoing = false,
+            isReadLocally = false,
+            readReceiptSent = true,
+            callType = callType,
+            callStatus = cleanStatus,
+            timestamp = SilentInboxLogic.normalizeTimestampMs(timestamp)
+        )
+        dao.insert(entity)
+        runCatching { ensureChatAvatar(normalizedChat, forceRefresh = false) }
         return entity
     }
 
@@ -708,19 +1161,91 @@ class SilentInboxRepository(
             ).ifBlank { existing?.chatPhone.orEmpty() }
         }
         val resolvedBio = gatewayOps.resolveBio(jid).ifBlank { existing?.chatBio.orEmpty() }
+        val existingAvatar = existing?.avatarPath.orEmpty().takeIf { path ->
+            path.isNotBlank() && File(path).let { it.exists() && it.length() > 0L }
+        }.orEmpty()
 
         val meta = SilentChatMetaEntity(
             chatJid = jid,
             customTitle = resolvedName,
             chatPhone = resolvedPhone,
             chatBio = resolvedBio,
+            avatarPath = existingAvatar,
             isGroup = isGroup,
             isPinned = existing?.isPinned ?: false,
             pinnedAt = existing?.pinnedAt ?: 0L,
             createdAt = existing?.createdAt ?: System.currentTimeMillis()
         )
         upsertMeta(meta)
-        Result.success(meta)
+        val fetchedAvatar = runCatching { ensureChatAvatar(jid, forceRefresh = false) }.getOrDefault("")
+        Result.success(if (fetchedAvatar.isNotBlank()) meta.copy(avatarPath = fetchedAvatar) else meta)
+    }
+
+    /** Fetches synced WhatsApp contacts enriched with any locally cached profile picture paths. */
+    suspend fun getSyncedContacts(): List<WaContactItem> = withContext(Dispatchers.IO) {
+        val contacts = gatewayOps.fetchContacts()
+        if (contacts.isEmpty()) return@withContext emptyList()
+        val metaByJid = (metaDao?.getAll() ?: fallbackMetaFlow.value.values.toList())
+            .associateBy { it.chatJid }
+        contacts.map { contact ->
+            val cachedMetaPath = metaByJid[contact.jid]?.avatarPath.orEmpty()
+            val validPath = cachedMetaPath.takeIf {
+                it.isNotBlank() && File(it).let { f -> f.exists() && f.length() > 0L }
+            } ?: avatarFileFor(contact.jid).takeIf { it.exists() && it.length() > 0L }?.absolutePath.orEmpty()
+            contact.copy(avatarPath = validPath)
+        }
+    }
+
+    /** Ensures the profile/group picture for [chatJid] is cached locally without emitting read receipts. */
+    suspend fun ensureChatAvatar(chatJid: String, forceRefresh: Boolean = false): String = withContext(Dispatchers.IO) {
+        if (chatJid.isBlank() || SilentInboxLogic.isIgnoredSystemJid(chatJid)) return@withContext ""
+        val existing = getMeta(chatJid)
+        val currentPath = existing?.avatarPath.orEmpty()
+        if (!forceRefresh && currentPath.isNotBlank() && File(currentPath).let { it.exists() && it.length() > 0L }) {
+            return@withContext currentPath
+        }
+        val targetFile = avatarFileFor(chatJid)
+        if (!forceRefresh && targetFile.exists() && targetFile.length() > 0L) {
+            saveAvatarPathToMeta(chatJid, targetFile.absolutePath, existing)
+            return@withContext targetFile.absolutePath
+        }
+        if (!gatewayOps.isGatewayConnected) return@withContext currentPath
+
+        val dl = gatewayOps.downloadProfilePicture(chatJid, targetFile, preview = true)
+        val savedPath = dl.getOrNull().orEmpty()
+        if (savedPath.isNotBlank() && File(savedPath).let { it.exists() && it.length() > 0L }) {
+            saveAvatarPathToMeta(chatJid, savedPath, existing)
+            return@withContext savedPath
+        }
+        currentPath
+    }
+
+    private fun avatarFileFor(chatJid: String): File {
+        val safe = chatJid.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80).ifBlank { "avatar" }
+        return File(avatarDir, "$safe.jpg")
+    }
+
+    private suspend fun saveAvatarPathToMeta(
+        chatJid: String,
+        avatarPath: String,
+        existingMeta: SilentChatMetaEntity?
+    ) {
+        if (existingMeta != null) {
+            if (metaDao != null) {
+                metaDao.updateAvatarPath(chatJid, avatarPath)
+            } else {
+                fallbackMetaFlow.value = fallbackMetaFlow.value + (chatJid to existingMeta.copy(avatarPath = avatarPath))
+            }
+        } else {
+            val isGroup = chatJid.endsWith("@g.us")
+            upsertMeta(
+                SilentChatMetaEntity(
+                    chatJid = chatJid,
+                    avatarPath = avatarPath,
+                    isGroup = isGroup
+                )
+            )
+        }
     }
 
     suspend fun setChatPinned(chatJid: String, pinned: Boolean) {
@@ -883,7 +1408,33 @@ class SilentInboxRepository(
         }
 
     /**
-     * Flushes any withheld read receipts for [chatJid] when sending a message/media,
+     * Exports a View-Once, Sticker, or media attachment permanently to the public Downloads/SAF folder
+     * without emitting any read or view-once opened receipt.
+     */
+    suspend fun exportMediaToDownloads(message: SilentMessageEntity): Result<String> = withContext(Dispatchers.IO) {
+        val sourcePath = if (message.localMediaPath.isNotBlank() && isMediaLocallyAvailable(message.localMediaPath)) {
+            message.localMediaPath
+        } else {
+            val dl = downloadMediaLocally(message)
+            if (dl.isFailure) return@withContext dl
+            dl.getOrThrow()
+        }
+        val fileName = SilentInboxLogic.buildSafeFileName(
+            messageId = message.id,
+            mediaType = message.mediaType,
+            mimeType = message.mimeType,
+            originalFileName = message.fileName
+        )
+        mediaStore.exportToDownloads(
+            sourcePathOrUri = sourcePath,
+            fileName = fileName,
+            mimeType = message.mimeType,
+            mediaType = message.mediaType
+        )
+    }
+
+    /**
+     * Flushes any withheld read receipts for [chatJid] when sending a message/media/reaction,
      * restoring normal read behavior for that chat.
      */
     private suspend fun restoreReadReceiptsBeforeSend(chatJid: String) {
@@ -902,10 +1453,14 @@ class SilentInboxRepository(
     }
 
     /**
-     * Sends a reply (or initial message) from the Silent Reader and restores normal WhatsApp read
+     * Sends a reply (or quoted reply) from the Silent Reader and restores normal WhatsApp read
      * behavior for this chat.
      */
-    suspend fun replyAndRestoreReadReceipts(chatJid: String, replyText: String): Result<Unit> {
+    suspend fun replyAndRestoreReadReceipts(
+        chatJid: String,
+        replyText: String,
+        replyTo: SilentMessageEntity? = null
+    ): Result<Unit> {
         val trimmed = replyText.trim()
         if (chatJid.isBlank()) {
             return Result.failure(IllegalArgumentException("Tujuan percakapan tidak valid."))
@@ -919,7 +1474,23 @@ class SilentInboxRepository(
 
         restoreReadReceiptsBeforeSend(chatJid)
 
-        val sendResult = gatewayOps.sendText(chatJid, trimmed)
+        val quotedId = replyTo?.whatsappMessageId.orEmpty()
+        val quotedParticipant = replyTo?.senderJid.orEmpty()
+        val quotedPreview = replyTo?.let {
+            it.content.ifBlank { SilentInboxLogic.formatMessagePreview(it) }
+        }.orEmpty()
+
+        val sendResult = if (quotedId.isNotBlank()) {
+            gatewayOps.sendTextReply(
+                target = chatJid,
+                text = trimmed,
+                quotedMsgId = quotedId,
+                quotedParticipant = quotedParticipant,
+                quotedText = quotedPreview
+            )
+        } else {
+            gatewayOps.sendText(chatJid, trimmed)
+        }
         if (sendResult.isFailure) {
             return Result.failure(
                 sendResult.exceptionOrNull() ?: IllegalStateException("Gagal mengirim pesan ke WhatsApp.")
@@ -934,8 +1505,54 @@ class SilentInboxRepository(
             mediaType = SilentMessageEntity.MEDIA_TYPE_TEXT,
             mimeType = "",
             fileName = "",
-            localMediaPath = ""
+            localMediaPath = "",
+            replyToMessageId = quotedId,
+            replyToSender = quotedParticipant,
+            replyToPreview = quotedPreview
         )
+        return Result.success(Unit)
+    }
+
+    /**
+     * Sends (or removes) an emoji reaction to [message] on WhatsApp and updates the local row,
+     * restoring normal read receipts for this chat.
+     */
+    suspend fun sendReactionAndRestoreReadReceipts(
+        message: SilentMessageEntity,
+        emoji: String
+    ): Result<Unit> {
+        val targetMsgId = message.whatsappMessageId
+        if (targetMsgId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Pesan ini tidak memiliki ID WhatsApp untuk reaksi."))
+        }
+        if (!gatewayOps.isGatewayConnected) {
+            return Result.failure(IllegalStateException("WhatsApp Gateway belum terhubung."))
+        }
+
+        restoreReadReceiptsBeforeSend(message.chatJid)
+
+        val existingMine = SilentInboxLogic.parseReactions(message.reactionsJson)
+            .firstOrNull { it.sender.equals("Me", ignoreCase = true) }
+        val effectiveEmoji = if (existingMine?.emoji == emoji) "" else emoji
+
+        val senderTarget = if (message.isOutgoing) "Me" else message.senderJid
+        val res = gatewayOps.sendReaction(
+            chat = message.chatJid,
+            sender = senderTarget,
+            targetMsgId = targetMsgId,
+            emoji = effectiveEmoji
+        )
+        if (res.isFailure) {
+            return Result.failure(res.exceptionOrNull() ?: IllegalStateException("Gagal mengirim reaksi."))
+        }
+
+        val updatedJson = SilentInboxLogic.applyReaction(
+            existingJson = message.reactionsJson,
+            sender = "Me",
+            emoji = effectiveEmoji,
+            timestampMs = System.currentTimeMillis()
+        )
+        dao.updateReactions(message.id, updatedJson)
         return Result.success(Unit)
     }
 
@@ -1013,7 +1630,10 @@ class SilentInboxRepository(
         mediaType: String,
         mimeType: String,
         fileName: String,
-        localMediaPath: String
+        localMediaPath: String,
+        replyToMessageId: String = "",
+        replyToSender: String = "",
+        replyToPreview: String = ""
     ): SilentMessageEntity {
         val isGroupChat = chatJid.endsWith("@g.us")
         val existingMeta = getMeta(chatJid)
@@ -1048,6 +1668,9 @@ class SilentInboxRepository(
             isOutgoing = true,
             isReadLocally = true,
             readReceiptSent = true,
+            replyToMessageId = replyToMessageId,
+            replyToSender = replyToSender,
+            replyToPreview = replyToPreview,
             timestamp = System.currentTimeMillis()
         )
         dao.insert(entity)
@@ -1070,6 +1693,7 @@ class SilentInboxRepository(
     suspend fun clearAll() {
         pendingMediaPayloads.clear()
         runCatching { pendingPayloadDir.deleteRecursively() }
+        runCatching { avatarDir.deleteRecursively() }
         dao.clearAll()
         metaDao?.clearAll()
         fallbackMetaFlow.value = emptyMap()

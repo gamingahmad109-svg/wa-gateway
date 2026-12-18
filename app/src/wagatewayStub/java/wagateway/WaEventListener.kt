@@ -14,7 +14,10 @@ interface WaEventListener {
         isGroup: Boolean,
         text: String,
         messageId: String,
-        timestamp: Long
+        timestamp: Long,
+        replyToId: String,
+        replyToSender: String,
+        replyToPreview: String
     )
     fun onMedia(
         sender: String,
@@ -26,6 +29,42 @@ interface WaEventListener {
         filename: String,
         messageId: String,
         timestamp: Long,
+        isViewOnce: Boolean,
+        replyToId: String,
+        replyToSender: String,
+        replyToPreview: String,
         payload: ByteArray
+    )
+    fun onMessageRevoked(
+        chat: String,
+        sender: String,
+        targetMessageId: String,
+        isFromMe: Boolean,
+        timestamp: Long
+    )
+    fun onMessageEdited(
+        chat: String,
+        sender: String,
+        targetMessageId: String,
+        newText: String,
+        isFromMe: Boolean,
+        timestamp: Long
+    )
+    fun onReaction(
+        chat: String,
+        sender: String,
+        targetMessageId: String,
+        emoji: String,
+        isFromMe: Boolean,
+        timestamp: Long
+    )
+    fun onCallEvent(
+        caller: String,
+        chat: String,
+        isVideo: Boolean,
+        isGroup: Boolean,
+        status: String,
+        callId: String,
+        timestamp: Long
     )
 }

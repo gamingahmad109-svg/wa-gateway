@@ -3,10 +3,15 @@ package wagateway
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -118,13 +123,73 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 		c.listener.OnConnectionStatus("Disconnected")
 	case *events.LoggedOut:
 		c.listener.OnConnectionStatus("Logged out")
-	case *events.Message:
-		// Never forward our own outgoing messages back into the agent, otherwise the
-		// agent would reply to itself. whatsmeow exposes this through Info.IsFromMe,
-		// so no guessing on the Kotlin side is required.
-		if evt.Info.IsFromMe {
+	case *events.CallOffer:
+		ctx := context.Background()
+		rawCaller := evt.From.ToNonAD()
+		callerJID := c.resolvePhoneJID(ctx, rawCaller, evt.CallCreator.ToNonAD())
+		if isIgnoredSystemChat(callerJID, rawCaller) {
 			return
 		}
+		callerStr := callerJID.String()
+		if callerJID.Server == types.DefaultUserServer && callerJID.User != "" {
+			c.setCachedPhone(callerStr, callerJID.User)
+		}
+		if name := c.lookupContactName(ctx, "", callerJID, rawCaller); name != "" {
+			c.setCachedName(callerStr, name)
+		}
+		isVideo := false
+		if evt.Data != nil {
+			if _, ok := evt.Data.GetOptionalChildByTag("video"); ok {
+				isVideo = true
+			}
+		}
+		c.listener.OnCallEvent(callerStr, callerStr, isVideo, false, "incoming", evt.CallID, evt.Timestamp.Unix())
+
+	case *events.CallOfferNotice:
+		ctx := context.Background()
+		rawCaller := evt.From.ToNonAD()
+		callerJID := c.resolvePhoneJID(ctx, rawCaller, evt.CallCreator.ToNonAD())
+		rawGroup := evt.GroupJID.ToNonAD()
+		isGroup := !rawGroup.IsEmpty() || strings.EqualFold(evt.Type, "group")
+		chatJID := rawGroup
+		if chatJID.IsEmpty() {
+			chatJID = callerJID
+		}
+		if isIgnoredSystemChat(chatJID, callerJID) {
+			return
+		}
+		callerStr := callerJID.String()
+		chatStr := chatJID.String()
+		if name := c.lookupContactName(ctx, "", callerJID, rawCaller); name != "" {
+			c.setCachedName(callerStr, name)
+		}
+		if isGroup {
+			_ = c.lookupGroupName(ctx, chatJID)
+		}
+		isVideo := strings.EqualFold(evt.Media, "video")
+		if !isVideo && evt.Data != nil {
+			if _, ok := evt.Data.GetOptionalChildByTag("video"); ok {
+				isVideo = true
+			}
+		}
+		c.listener.OnCallEvent(callerStr, chatStr, isVideo, isGroup, "incoming", evt.CallID, evt.Timestamp.Unix())
+
+	case *events.CallTerminate:
+		ctx := context.Background()
+		rawCaller := evt.From.ToNonAD()
+		callerJID := c.resolvePhoneJID(ctx, rawCaller, evt.CallCreator.ToNonAD())
+		if isIgnoredSystemChat(callerJID, rawCaller) {
+			return
+		}
+		callerStr := callerJID.String()
+		reasonLower := strings.ToLower(strings.TrimSpace(evt.Reason))
+		status := "ended"
+		if reasonLower == "" || strings.Contains(reasonLower, "timeout") || strings.Contains(reasonLower, "missed") {
+			status = "missed"
+		}
+		c.listener.OnCallEvent(callerStr, callerStr, false, false, status, evt.CallID, evt.Timestamp.Unix())
+
+	case *events.Message:
 		if isIgnoredSystemChat(evt.Info.Chat.ToNonAD(), evt.Info.Sender.ToNonAD()) {
 			return
 		}
@@ -132,71 +197,245 @@ func (c *Client) handleEvent(rawEvt interface{}) {
 		// Resolve @lid -> @s.whatsapp.net when available and cache contact/group display names
 		// purely via local store lookups & read-only group metadata (never sends read receipts).
 		sender, chat := c.resolveAndCacheMessageMeta(evt)
-		// Info.ID is forwarded so Kotlin can mark the message as read (centang biru)
-		// and, later on, edit it once the agent has produced a reply.
 		msgID := string(evt.Info.ID)
 		ts := evt.Info.Timestamp.Unix()
 
+		if evt.Message != nil {
+			// 1. Handle ProtocolMessage (Anti-Delete REVOKE & MESSAGE_EDIT) before IsFromMe check
+			// so both contact revokes/edits and multi-device edits stay accurate locally.
+			protoMsg := evt.Message.GetProtocolMessage()
+			if protoMsg == nil && evt.Message.GetEditedMessage() != nil && evt.Message.GetEditedMessage().GetMessage() != nil {
+				protoMsg = evt.Message.GetEditedMessage().GetMessage().GetProtocolMessage()
+			}
+			if protoMsg != nil && protoMsg.Type != nil {
+				switch *protoMsg.Type {
+				case waE2E.ProtocolMessage_REVOKE:
+					targetID := ""
+					if protoMsg.GetKey() != nil {
+						targetID = protoMsg.GetKey().GetID()
+					}
+					if targetID != "" {
+						c.listener.OnMessageRevoked(chat, sender, targetID, evt.Info.IsFromMe, ts)
+					}
+					return
+				case waE2E.ProtocolMessage_MESSAGE_EDIT:
+					targetID := ""
+					if protoMsg.GetKey() != nil {
+						targetID = protoMsg.GetKey().GetID()
+					}
+					newText := extractPlainTextOrCaption(protoMsg.GetEditedMessage())
+					if targetID != "" && newText != "" {
+						c.listener.OnMessageEdited(chat, sender, targetID, newText, evt.Info.IsFromMe, ts)
+					}
+					return
+				}
+			}
+
+			// 2. Handle emoji ReactionMessage
+			if reactMsg := evt.Message.GetReactionMessage(); reactMsg != nil {
+				targetID := ""
+				if reactMsg.GetKey() != nil {
+					targetID = reactMsg.GetKey().GetID()
+				}
+				if targetID != "" {
+					c.listener.OnReaction(chat, sender, targetID, reactMsg.GetText(), evt.Info.IsFromMe, ts)
+				}
+				return
+			}
+		}
+
+		// Never forward our own regular outgoing messages back into the agent, otherwise the
+		// agent would reply to itself.
+		if evt.Info.IsFromMe {
+			return
+		}
+
+		innerMsg, isViewOnce := unwrapViewOnceMessage(evt.Message)
+		if innerMsg == nil {
+			return
+		}
+		replyToID, replyToSender, replyToPreview := c.extractQuoteInfo(context.Background(), innerMsg)
+
 		// Media support: wrap inside waE2E.Message before marshalling so DownloadMedia
 		// (which unmarshals waE2E.Message) can always decrypt and fetch the media bytes.
-		if evt.Message != nil && evt.Message.GetImageMessage() != nil {
-			wrapper := &waE2E.Message{ImageMessage: evt.Message.GetImageMessage()}
+		if img := innerMsg.GetImageMessage(); img != nil {
+			vo := isViewOnce || img.GetViewOnce()
+			wrapper := &waE2E.Message{ImageMessage: img}
 			if payload, err := proto.Marshal(wrapper); err == nil {
 				c.listener.OnMedia(sender, chat, evt.Info.IsGroup, "image",
-					evt.Message.GetImageMessage().GetMimetype(),
-					evt.Message.GetImageMessage().GetCaption(),
+					img.GetMimetype(),
+					img.GetCaption(),
 					"",
-					msgID, ts, payload)
+					msgID, ts, vo, replyToID, replyToSender, replyToPreview, payload)
 			}
 			return
 		}
-		if evt.Message != nil && evt.Message.GetAudioMessage() != nil {
-			wrapper := &waE2E.Message{AudioMessage: evt.Message.GetAudioMessage()}
+		if aud := innerMsg.GetAudioMessage(); aud != nil {
+			vo := isViewOnce || aud.GetViewOnce()
+			wrapper := &waE2E.Message{AudioMessage: aud}
 			if payload, err := proto.Marshal(wrapper); err == nil {
 				c.listener.OnMedia(sender, chat, evt.Info.IsGroup, "audio",
-					evt.Message.GetAudioMessage().GetMimetype(),
+					aud.GetMimetype(),
 					"",
 					"",
-					msgID, ts, payload)
+					msgID, ts, vo, replyToID, replyToSender, replyToPreview, payload)
 			}
 			return
 		}
-		if evt.Message != nil && evt.Message.GetVideoMessage() != nil {
-			wrapper := &waE2E.Message{VideoMessage: evt.Message.GetVideoMessage()}
+		if vid := innerMsg.GetVideoMessage(); vid != nil {
+			vo := isViewOnce || vid.GetViewOnce()
+			wrapper := &waE2E.Message{VideoMessage: vid}
 			if payload, err := proto.Marshal(wrapper); err == nil {
 				c.listener.OnMedia(sender, chat, evt.Info.IsGroup, "video",
-					evt.Message.GetVideoMessage().GetMimetype(),
-					evt.Message.GetVideoMessage().GetCaption(),
+					vid.GetMimetype(),
+					vid.GetCaption(),
 					"",
-					msgID, ts, payload)
+					msgID, ts, vo, replyToID, replyToSender, replyToPreview, payload)
 			}
 			return
 		}
-		if evt.Message != nil && evt.Message.GetDocumentMessage() != nil {
-			wrapper := &waE2E.Message{DocumentMessage: evt.Message.GetDocumentMessage()}
+		if doc := innerMsg.GetDocumentMessage(); doc != nil {
+			wrapper := &waE2E.Message{DocumentMessage: doc}
 			if payload, err := proto.Marshal(wrapper); err == nil {
 				c.listener.OnMedia(sender, chat, evt.Info.IsGroup, "document",
-					evt.Message.GetDocumentMessage().GetMimetype(),
-					evt.Message.GetDocumentMessage().GetCaption(),
-					evt.Message.GetDocumentMessage().GetFileName(),
-					msgID, ts, payload)
+					doc.GetMimetype(),
+					doc.GetCaption(),
+					doc.GetFileName(),
+					msgID, ts, isViewOnce, replyToID, replyToSender, replyToPreview, payload)
+			}
+			return
+		}
+		if stk := innerMsg.GetStickerMessage(); stk != nil {
+			wrapper := &waE2E.Message{StickerMessage: stk}
+			if payload, err := proto.Marshal(wrapper); err == nil {
+				mime := stk.GetMimetype()
+				if strings.TrimSpace(mime) == "" {
+					mime = "image/webp"
+				}
+				c.listener.OnMedia(sender, chat, evt.Info.IsGroup, "sticker",
+					mime,
+					"",
+					"stiker.webp",
+					msgID, ts, isViewOnce, replyToID, replyToSender, replyToPreview, payload)
 			}
 			return
 		}
 
-		var text string
-		if evt.Message != nil {
-			text = evt.Message.GetConversation()
-			if text == "" && evt.Message.GetExtendedTextMessage() != nil {
-				text = evt.Message.GetExtendedTextMessage().GetText()
-			}
-		}
+		text := extractPlainTextOrCaption(innerMsg)
 		if text == "" {
 			return
 		}
 
-		c.listener.OnMessage(sender, chat, evt.Info.IsGroup, text, msgID, ts)
+		c.listener.OnMessage(sender, chat, evt.Info.IsGroup, text, msgID, ts, replyToID, replyToSender, replyToPreview)
 	}
+}
+
+func unwrapViewOnceMessage(msg *waE2E.Message) (*waE2E.Message, bool) {
+	current := msg
+	isViewOnce := false
+	for i := 0; i < 4 && current != nil; i++ {
+		if vo := current.GetViewOnceMessage(); vo != nil && vo.GetMessage() != nil {
+			isViewOnce = true
+			current = vo.GetMessage()
+			continue
+		}
+		if vo2 := current.GetViewOnceMessageV2(); vo2 != nil && vo2.GetMessage() != nil {
+			isViewOnce = true
+			current = vo2.GetMessage()
+			continue
+		}
+		if voExt := current.GetViewOnceMessageV2Extension(); voExt != nil && voExt.GetMessage() != nil {
+			isViewOnce = true
+			current = voExt.GetMessage()
+			continue
+		}
+		break
+	}
+	return current, isViewOnce
+}
+
+func extractPlainTextOrCaption(msg *waE2E.Message) string {
+	inner, isVO := unwrapViewOnceMessage(msg)
+	if inner == nil {
+		return ""
+	}
+	var res string
+	switch {
+	case inner.GetConversation() != "":
+		res = inner.GetConversation()
+	case inner.GetExtendedTextMessage() != nil && inner.GetExtendedTextMessage().GetText() != "":
+		res = inner.GetExtendedTextMessage().GetText()
+	case inner.GetImageMessage() != nil:
+		if capStr := inner.GetImageMessage().GetCaption(); capStr != "" {
+			res = "[Foto] " + capStr
+		} else {
+			res = "[Foto]"
+		}
+	case inner.GetVideoMessage() != nil:
+		if capStr := inner.GetVideoMessage().GetCaption(); capStr != "" {
+			res = "[Video] " + capStr
+		} else {
+			res = "[Video]"
+		}
+	case inner.GetAudioMessage() != nil:
+		res = "[Voice Note / Audio]"
+	case inner.GetDocumentMessage() != nil:
+		if fn := inner.GetDocumentMessage().GetFileName(); fn != "" {
+			res = "[Dokumen] " + fn
+		} else {
+			res = "[Dokumen]"
+		}
+	case inner.GetStickerMessage() != nil:
+		res = "[Stiker]"
+	}
+	if isVO && res != "" && !strings.HasPrefix(res, "[Sekali Lihat]") {
+		return "[Sekali Lihat] " + res
+	}
+	return res
+}
+
+func extractContextInfo(msg *waE2E.Message) *waE2E.ContextInfo {
+	if msg == nil {
+		return nil
+	}
+	switch {
+	case msg.GetExtendedTextMessage() != nil:
+		return msg.GetExtendedTextMessage().GetContextInfo()
+	case msg.GetImageMessage() != nil:
+		return msg.GetImageMessage().GetContextInfo()
+	case msg.GetVideoMessage() != nil:
+		return msg.GetVideoMessage().GetContextInfo()
+	case msg.GetAudioMessage() != nil:
+		return msg.GetAudioMessage().GetContextInfo()
+	case msg.GetDocumentMessage() != nil:
+		return msg.GetDocumentMessage().GetContextInfo()
+	case msg.GetStickerMessage() != nil:
+		return msg.GetStickerMessage().GetContextInfo()
+	default:
+		return nil
+	}
+}
+
+func (c *Client) extractQuoteInfo(ctx context.Context, msg *waE2E.Message) (string, string, string) {
+	ctxInfo := extractContextInfo(msg)
+	if ctxInfo == nil {
+		return "", "", ""
+	}
+	stanzaID := strings.TrimSpace(ctxInfo.GetStanzaID())
+	if stanzaID == "" && ctxInfo.GetQuotedMessage() == nil {
+		return "", "", ""
+	}
+	senderStr := strings.TrimSpace(ctxInfo.GetParticipant())
+	if parsed := parseJIDOrEmpty(senderStr); !parsed.IsEmpty() {
+		resolved := c.resolvePhoneJID(ctx, parsed)
+		if name := c.lookupContactName(ctx, "", resolved, parsed); name != "" {
+			senderStr = name
+		} else if resolved.Server == types.DefaultUserServer && resolved.User != "" {
+			senderStr = "+" + resolved.User
+		}
+	}
+	preview := strings.TrimSpace(extractPlainTextOrCaption(ctxInfo.GetQuotedMessage()))
+	return stanzaID, senderStr, preview
 }
 
 func (c *Client) setCachedName(jidStr, name string) {
@@ -910,6 +1149,229 @@ func (c *Client) SendText(target string, text string) (string, error) {
 	}
 
 	return string(resp.ID), nil
+}
+
+// SendTextReply sends a text message quoting a specific previous message (ContextInfo).
+func (c *Client) SendTextReply(target, text, quotedMsgID, quotedParticipant, quotedText string) (string, error) {
+	if strings.TrimSpace(quotedMsgID) == "" {
+		return c.SendText(target, text)
+	}
+	cli := c.cli
+	if cli == nil || !cli.IsConnected() {
+		return "", errors.New("client is not connected")
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", errors.New("message text cannot be empty")
+	}
+	recipient, err := resolveRecipient(target)
+	if err != nil {
+		return "", err
+	}
+
+	partStr := strings.TrimSpace(quotedParticipant)
+	if partStr == "" {
+		partStr = recipient.String()
+	} else if parsed := parseJIDOrEmpty(partStr); !parsed.IsEmpty() {
+		partStr = parsed.ToNonAD().String()
+	} else {
+		partStr = recipient.String()
+	}
+
+	msg := &waE2E.Message{
+		ExtendedTextMessage: &waE2E.ExtendedTextMessage{
+			Text: proto.String(text),
+			ContextInfo: &waE2E.ContextInfo{
+				StanzaID:      proto.String(quotedMsgID),
+				Participant:   proto.String(partStr),
+				QuotedMessage: &waE2E.Message{Conversation: proto.String(quotedText)},
+			},
+		},
+	}
+
+	resp, err := cli.SendMessage(context.Background(), recipient, msg)
+	if err != nil {
+		return "", fmt.Errorf("failed to send quoted reply: %w", err)
+	}
+	return string(resp.ID), nil
+}
+
+// SendReaction sends (or removes when emoji == "") a WhatsApp emoji reaction on targetMsgID.
+func (c *Client) SendReaction(chat string, sender string, targetMsgID string, emoji string) error {
+	cli := c.cli
+	if cli == nil || !cli.IsConnected() {
+		return errors.New("client is not connected")
+	}
+	if strings.TrimSpace(targetMsgID) == "" {
+		return errors.New("target message ID cannot be empty")
+	}
+	chatJID, err := resolveRecipient(chat)
+	if err != nil {
+		return err
+	}
+	senderJID := parseJIDOrEmpty(sender)
+	if senderJID.IsEmpty() {
+		if strings.EqualFold(strings.TrimSpace(sender), "Me") && cli.Store != nil && cli.Store.ID != nil {
+			senderJID = cli.Store.ID.ToNonAD()
+		} else {
+			senderJID = chatJID
+		}
+	}
+	reactionMsg := cli.BuildReaction(chatJID, senderJID, types.MessageID(targetMsgID), emoji)
+	// Fallback ensure key is populated cleanly when BuildReaction is used on self messages
+	if reactionMsg.GetReactionMessage() != nil && reactionMsg.GetReactionMessage().GetKey() != nil {
+		if strings.EqualFold(strings.TrimSpace(sender), "Me") {
+			reactionMsg.GetReactionMessage().GetKey().FromMe = proto.Bool(true)
+			reactionMsg.GetReactionMessage().GetKey().RemoteJID = proto.String(chatJID.String())
+		}
+	}
+	if _, err := cli.SendMessage(context.Background(), chatJID, reactionMsg); err != nil {
+		return fmt.Errorf("failed to send reaction: %w", err)
+	}
+	return nil
+}
+
+type waContactDTO struct {
+	JID          string `json:"jid"`
+	Name         string `json:"name"`
+	Phone        string `json:"phone"`
+	BusinessName string `json:"businessName"`
+}
+
+// GetContactsJSON returns all synced WhatsApp contacts as a JSON array string sorted by name.
+// Purely reads local store without emitting any presence or read receipts.
+func (c *Client) GetContactsJSON() string {
+	cli := c.cli
+	if cli == nil || cli.Store == nil || cli.Store.Contacts == nil {
+		return "[]"
+	}
+	ctx := context.Background()
+	rawContacts, err := cli.Store.Contacts.GetAllContacts(ctx)
+	if err != nil || len(rawContacts) == 0 {
+		return "[]"
+	}
+
+	seen := make(map[string]waContactDTO)
+	for rawJID, info := range rawContacts {
+		clean := rawJID.ToNonAD()
+		if clean.IsEmpty() || isIgnoredSystemChat(clean, clean) || clean.Server == types.GroupServer {
+			continue
+		}
+		resolved := c.resolvePhoneJID(ctx, clean)
+		if resolved.Server != types.DefaultUserServer || resolved.User == "" {
+			continue
+		}
+		jidStr := resolved.String()
+		name := strings.TrimSpace(info.FullName)
+		if name == "" {
+			name = strings.TrimSpace(info.FirstName)
+		}
+		if name == "" {
+			name = strings.TrimSpace(info.BusinessName)
+		}
+		if name == "" {
+			name = strings.TrimSpace(info.PushName)
+		}
+		existing, ok := seen[jidStr]
+		if !ok || (existing.Name == "" && name != "") {
+			seen[jidStr] = waContactDTO{
+				JID:          jidStr,
+				Name:         name,
+				Phone:        resolved.User,
+				BusinessName: strings.TrimSpace(info.BusinessName),
+			}
+		}
+	}
+
+	list := make([]waContactDTO, 0, len(seen))
+	for _, item := range seen {
+		list = append(list, item)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		ni := strings.ToLower(list[i].Name)
+		nj := strings.ToLower(list[j].Name)
+		if ni == "" && nj != "" {
+			return false
+		}
+		if ni != "" && nj == "" {
+			return true
+		}
+		if ni != nj {
+			return ni < nj
+		}
+		return list[i].Phone < list[j].Phone
+	})
+
+	bytes, err := json.Marshal(list)
+	if err != nil {
+		return "[]"
+	}
+	return string(bytes)
+}
+
+// DownloadProfilePicture fetches the WhatsApp profile or group photo via a read-only query
+// and writes the image bytes to destPath. Returns "" with nil error if no photo is available.
+func (c *Client) DownloadProfilePicture(jidStr string, destPath string, preview bool) (string, error) {
+	cli := c.cli
+	if cli == nil || !cli.IsConnected() {
+		return "", errors.New("client is not connected")
+	}
+	if strings.TrimSpace(jidStr) == "" || strings.TrimSpace(destPath) == "" {
+		return "", nil
+	}
+	jid := parseJIDOrEmpty(jidStr)
+	if jid.IsEmpty() {
+		return "", nil
+	}
+	clean := jid.ToNonAD()
+	if isIgnoredSystemChat(clean, clean) {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if clean.Server == types.HiddenUserServer {
+		clean = c.resolvePhoneJID(ctx, clean)
+	}
+
+	picInfo, err := cli.GetProfilePictureInfo(ctx, clean, &whatsmeow.GetProfilePictureParams{
+		Preview: preview,
+	})
+	if err != nil {
+		if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) || errors.Is(err, whatsmeow.ErrProfilePictureUnauthorized) {
+			return "", nil
+		}
+		return "", err
+	}
+	if picInfo == nil || strings.TrimSpace(picInfo.URL) == "" {
+		return "", nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, picInfo.URL, nil)
+	if err != nil {
+		return "", err
+	}
+	httpCli := newMediaHTTPClient()
+	resp, err := httpCli.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("profile picture HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil || len(data) == 0 {
+		return "", err
+	}
+	if dir := filepath.Dir(destPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+	}
+	if err := os.WriteFile(destPath, data, 0o644); err != nil {
+		return "", err
+	}
+	return destPath, nil
 }
 
 // EditText replaces the content of a message we already sent (used for the

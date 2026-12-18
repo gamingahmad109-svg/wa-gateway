@@ -175,8 +175,9 @@ object SilentNotificationHelper {
             )
         }
 
+        val isCallEvent = latestMessage.mediaType == SilentMessageEntity.MEDIA_TYPE_CALL
         val subText = buildString {
-            append("Silent Mode · Tanpa centang biru")
+            append(if (isCallEvent) "Panggilan WhatsApp · Silent Mode" else "Silent Mode · Tanpa centang biru")
             if (!isGroup && identity.displayPhone.isNotBlank()) {
                 append(" · ")
                 append(identity.displayPhone)
@@ -184,13 +185,13 @@ object SilentNotificationHelper {
         }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_notify_chat)
+            .setSmallIcon(if (isCallEvent) android.R.drawable.sym_call_incoming else android.R.drawable.stat_notify_chat)
             .setContentTitle(identity.displayTitle)
             .setContentText(SilentInboxLogic.formatMessagePreview(latestMessage))
             .setSubText(subText)
             .setStyle(messagingStyle)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setCategory(if (isCallEvent) NotificationCompat.CATEGORY_CALL else NotificationCompat.CATEGORY_MESSAGE)
             .setAutoCancel(true)
             .setWhen(latestMessage.timestamp)
             .setShowWhen(true)
